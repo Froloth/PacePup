@@ -51,6 +51,7 @@ final class LivePupInstance {
 
     // Playful antics: propeller flight, Dock digging/plucking, and carried icons
     var anticsCooldown: Double = 7.0
+    var wallClimbCooldown: Double = 6.0
     var propellerRotorAngle: CGFloat = 0
     var carriedLoot: CarriedLootItem?
     var carriedLootRemaining: Double = 0
@@ -678,6 +679,7 @@ public final class DesktopStageController {
             inst.shyCooldown = max(0, inst.shyCooldown - dt)
             inst.dizzyCooldown = max(0, inst.dizzyCooldown - dt)
             inst.anticsCooldown = max(0, inst.anticsCooldown - dt)
+            inst.wallClimbCooldown = max(0, inst.wallClimbCooldown - dt)
 
             // Count down carried loot lifetime and stash gently onto desktop when finished carrying
             if let carried = inst.carriedLoot {
@@ -872,10 +874,9 @@ public final class DesktopStageController {
                 continue
             }
 
-            // 5. Airborne Gravity / Toss -> Automatic Parachute Deploy on High Drops!
+            // 5. Airborne Gravity / Toss -> Emergency Parachute only on very high free-falls (>= 420pt & fast descent)!
             if inst.position.y > activeFloorY + 1.5 || abs(inst.velocity.dy) > 1.0 {
-                // Deploy parachute automatically when falling downward from >= 145pt above floor!
-                if inst.velocity.dy <= -110 && (inst.position.y - activeFloorY) >= 145 {
+                if inst.velocity.dy <= -480 && (inst.position.y - activeFloorY) >= 420 {
                     inst.velocity = .zero
                     inst.routine = .parachuteDrop(
                         releaseDelay: 0,
@@ -1335,17 +1336,22 @@ public final class DesktopStageController {
 
             if inst.position.y <= floorY {
                 inst.position.y = floorY
-                inst.position.x = (side < 0) ? screenMinX : screenMaxX
+                inst.position.x = (side < 0) ? (screenMinX + 8) : max(screenMinX, screenMaxX - 8)
                 inst.facingRight = (side < 0)
+                inst.wallClimbCooldown = Double.random(in: 24.0...38.0)
                 transform.pivotsFromCenter = false
                 transform.rotationDegrees = 0
                 inst.triggerSquish(duration: 0.32, amplitude: 0.18)
-                transitionToNextRoutine(
-                    inst,
-                    floorMinX: screenMinX,
-                    floorMaxX: screenMaxX,
-                    floorY: floorY,
-                    ceilingMaxY: screenMaxY
+                // Always walk INWARD away from the wall after descending so it never loops on the edge!
+                let span = max(40.0, screenMaxX - screenMinX)
+                let inwardDist = min(span * 0.45, CGFloat.random(in: 130...280))
+                let inwardTarget = (side < 0)
+                    ? min(screenMaxX, inst.position.x + inwardDist)
+                    : max(screenMinX, inst.position.x - inwardDist)
+                inst.routine = .targetStroll(
+                    targetX: inwardTarget,
+                    speedScale: CGFloat.random(in: 0.92...1.15),
+                    midHopAtDistance: nil
                 )
             }
             return true
@@ -1729,6 +1735,7 @@ public final class DesktopStageController {
             isCarryingLoot: inst.carriedLoot != nil,
             playfulAnticsEnabled: spaceConfiguration.playfulAnticsEnabled,
             anticsCooldownRemaining: inst.anticsCooldown,
+            wallClimbCooldownRemaining: inst.wallClimbCooldown,
             vitalMode: latestVitalInput.mode,
             feverLevel: latestVitalInput.feverLevel,
             burstCooldownRemaining: inst.burstCooldown
@@ -1740,6 +1747,9 @@ public final class DesktopStageController {
         )
         inst.routine = decision.routine
         inst.burstCooldown = decision.newBurstCooldown
+        if case .wallClimb = decision.routine {
+            inst.wallClimbCooldown = Double.random(in: 24.0...38.0)
+        }
 
         let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
         switch decision.routine {
@@ -2008,6 +2018,18 @@ public final class DesktopStageController {
             inst.perchedWindowID = nil
             inst.pendingDockLoot = nil
             inst.pendingDockSeamAnchor = nil
+            inst.pendingLiveDockTile = nil
+            inst.pendingRealDesktopItem = nil
+            // Immediately detach from any wall climb/peek/slide, flight, or Dock routine when grabbed!
+            switch inst.routine {
+            case .wallClimb, .wallPeek, .wallSlide:
+                inst.wallClimbCooldown = Double.random(in: 20.0...34.0)
+                inst.routine = .cozySit(remaining: 2.0)
+            case .parachuteDrop, .propellerFlight, .digDock, .pluckDockIcon, .approachDockSlot:
+                inst.routine = .cozySit(remaining: 2.0)
+            default:
+                break
+            }
             inst.velocity = .zero
             inst.lastDragPoint = screenPt
             let now = ProcessInfo.processInfo.systemUptime
@@ -2050,13 +2072,14 @@ public final class DesktopStageController {
         inst.panel.canvasView.onDragEnded = { [weak self, weak inst] screenPt in
             guard let self, let inst else { return }
             inst.isDragging = false
-            // Reset any special routine so gravity/throw takes over first
+            // Guarantee ALL wall/flight/Dock routines are cleared so airborne gravity always drops the pup!
             switch inst.routine {
-            case .parachuteDrop, .propellerFlight, .digDock, .pluckDockIcon:
-                inst.routine = .cozySit(remaining: 2.5)
+            case .wallClimb, .wallPeek, .wallSlide, .parachuteDrop, .propellerFlight, .digDock, .pluckDockIcon, .approachDockSlot:
+                inst.routine = .cozySit(remaining: 2.2)
             default:
                 break
             }
+            inst.velocity = CGVector(dx: 0, dy: -30)
             let now = ProcessInfo.processInfo.systemUptime
             inst.dragSamples.append((now, screenPt))
             if let first = inst.dragSamples.first {
@@ -2077,6 +2100,19 @@ public final class DesktopStageController {
 
         inst.panel.canvasView.onSingleClick = { [weak self, weak inst] in
             guard let self, let inst else { return }
+            // Clicking a pup while it is on a wall makes it lose grip and fall off inward!
+            switch inst.routine {
+            case .wallClimb(let side, _), .wallPeek(let side, _), .wallSlide(let side):
+                let inward: CGFloat = (side < 0) ? 1.0 : -1.0
+                inst.position.x += inward * 26.0
+                inst.velocity = CGVector(dx: inward * 95.0, dy: 55.0)
+                inst.wallClimbCooldown = Double.random(in: 20.0...34.0)
+                inst.routine = .cozySit(remaining: 2.2)
+                self.onPetInteraction?(charID)
+                return
+            default:
+                break
+            }
             // Clicking a pup that is carrying a stolen icon makes it drop/stash the icon in surprise!
             if let carried = inst.carriedLoot {
                 self.stashPupCarriedLoot(inst, item: carried)

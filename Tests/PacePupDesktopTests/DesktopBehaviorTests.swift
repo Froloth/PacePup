@@ -106,6 +106,20 @@ struct DesktopBehaviorTests {
             }
         }
         #expect(sawWallClimb)
+
+        // When wallClimbCooldownRemaining > 0 or right after wallSlide, NEVER re-triggers wallClimb!
+        var cooledCtx = ctx
+        cooledCtx.wallClimbCooldownRemaining = 20.0
+        for _ in 0..<80 {
+            let d1 = PupBehaviorPlanner.chooseNextRoutine(after: .cozySit(remaining: 0), context: cooledCtx, rng: &rng)
+            if case .wallClimb = d1.routine {
+                Issue.record("Should never climb wall while wallClimbCooldownRemaining > 0")
+            }
+            let d2 = PupBehaviorPlanner.chooseNextRoutine(after: .wallSlide(side: -1), context: ctx, rng: &rng)
+            if case .wallClimb = d2.routine {
+                Issue.record("Should never immediately re-climb wall right after wallSlide")
+            }
+        }
     }
 
     @Test("Dock geometry resolves bottom, left, right, and auto-hidden popped-out Dock accurately")

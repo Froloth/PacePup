@@ -59,6 +59,7 @@ public struct PupDecisionContext: Sendable {
     public var isCarryingLoot: Bool
     public var playfulAnticsEnabled: Bool
     public var anticsCooldownRemaining: Double
+    public var wallClimbCooldownRemaining: Double
     public var vitalMode: DesktopActivityMode
     public var feverLevel: Double
     public var burstCooldownRemaining: Double
@@ -74,6 +75,7 @@ public struct PupDecisionContext: Sendable {
         isCarryingLoot: Bool = false,
         playfulAnticsEnabled: Bool = true,
         anticsCooldownRemaining: Double = 0.0,
+        wallClimbCooldownRemaining: Double = 0.0,
         vitalMode: DesktopActivityMode,
         feverLevel: Double,
         burstCooldownRemaining: Double
@@ -88,6 +90,7 @@ public struct PupDecisionContext: Sendable {
         self.isCarryingLoot = isCarryingLoot
         self.playfulAnticsEnabled = playfulAnticsEnabled
         self.anticsCooldownRemaining = anticsCooldownRemaining
+        self.wallClimbCooldownRemaining = wallClimbCooldownRemaining
         self.vitalMode = vitalMode
         self.feverLevel = feverLevel
         self.burstCooldownRemaining = burstCooldownRemaining
@@ -129,11 +132,18 @@ public enum PupBehaviorPlanner {
         }
 
         if justMoved {
-            // Near a screen edge right after arriving? 42% chance to immediately climb the wall!
-            if !context.isOnWindowPerch && (context.ceilingMaxY - context.floorY) > 180 {
-                let nearLeft = (context.currentX - context.floorMinX) < 64
-                let nearRight = (context.floorMaxX - context.currentX) < 64
-                if (nearLeft || nearRight), Double.random(in: 0...1, using: &rng) < 0.42 {
+            // Near a screen edge right after arriving (NEVER after wallSlide, and ONLY when off wall cooldown!):
+            let cameOffWall: Bool = switch previous {
+            case .wallSlide, .wallClimb, .wallPeek: true
+            default: false
+            }
+            if !cameOffWall,
+               context.wallClimbCooldownRemaining <= 0,
+               !context.isOnWindowPerch,
+               (context.ceilingMaxY - context.floorY) > 180 {
+                let nearLeft = (context.currentX - context.floorMinX) < 56
+                let nearRight = (context.floorMaxX - context.currentX) < 56
+                if (nearLeft || nearRight), Double.random(in: 0...1, using: &rng) < 0.25 {
                     return makeWallClimbDecision(nearLeft: nearLeft, context: context, rng: &rng)
                 }
             }
@@ -179,11 +189,13 @@ public enum PupBehaviorPlanner {
             )
         }
 
-        // 4. Wall climb adventure when near left or right edge
-        if !context.isOnWindowPerch && (context.ceilingMaxY - context.floorY) > 180 {
-            let nearLeft = (context.currentX - context.floorMinX) < 96
-            let nearRight = (context.floorMaxX - context.currentX) < 96
-            if (nearLeft || nearRight), Double.random(in: 0...1, using: &rng) < 0.45 {
+        // 4. Wall climb adventure when near left or right edge (strictly gated by wallClimbCooldown!)
+        if context.wallClimbCooldownRemaining <= 0,
+           !context.isOnWindowPerch,
+           (context.ceilingMaxY - context.floorY) > 180 {
+            let nearLeft = (context.currentX - context.floorMinX) < 76
+            let nearRight = (context.floorMaxX - context.currentX) < 76
+            if (nearLeft || nearRight), Double.random(in: 0...1, using: &rng) < 0.28 {
                 return makeWallClimbDecision(nearLeft: nearLeft, context: context, rng: &rng)
             }
         }
@@ -252,8 +264,8 @@ public enum PupBehaviorPlanner {
         let roll = Double.random(in: 0...1, using: &rng)
         if roll < 0.68 && span >= 50 {
             let target: CGFloat
-            // 24% of strolls deliberately head to a screen wall so wall-climbing & ceiling parachutes happen naturally!
-            if !context.isOnWindowPerch && Double.random(in: 0...1, using: &rng) < 0.24 {
+            // 10% of strolls (only when wallClimbCooldown is ready) aim near a screen edge
+            if !context.isOnWindowPerch && context.wallClimbCooldownRemaining <= 0 && Double.random(in: 0...1, using: &rng) < 0.10 {
                 target = Bool.random(using: &rng)
                     ? context.floorMinX + CGFloat.random(in: 4...24, using: &rng)
                     : context.floorMaxX - CGFloat.random(in: 4...24, using: &rng)
