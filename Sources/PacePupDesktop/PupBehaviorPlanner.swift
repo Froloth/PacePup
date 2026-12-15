@@ -13,8 +13,8 @@ public enum PupRoutine: Sendable, Equatable {
     case targetStroll(targetX: CGFloat, speedScale: CGFloat, midHopAtDistance: CGFloat?)
     /// Energetic sprint dash triggered by CPU or network activity, followed by a brief breather.
     case vitalBurst(targetX: CGFloat, remaining: Double)
-    /// Rosy-flushed fever waddle and brief panting pauses under heavy system load.
-    case feverRest(remaining: Double, trudgeTargetX: CGFloat?)
+    /// Rosy-flushed stationary panting rest under heavy system load (never slides horizontally while sitting!).
+    case feverRest(remaining: Double)
     /// Joyful hop sequence (1 to 3 hops, optionally drifting horizontally).
     case playfulHop(elapsed: Double, totalDuration: Double, hops: Int, driftVelocityX: CGFloat)
     /// Quick playful scoot when cursor hovers right on top of the pup, then turning back.
@@ -105,21 +105,30 @@ public enum PupBehaviorPlanner {
     ) -> (routine: PupRoutine, newBurstCooldown: Double) {
         let span = max(1.0, context.floorMaxX - context.floorMinX)
 
-        // 1. Overloaded / Feverish: alternate short rosy-flushed trudges with brief panting pauses
+        // 1. Overloaded / Feverish: alternate stationary panting rest (.fever pose, zero sliding!)
+        //    with actual leg-animated slow walks (.targetStroll -> .walk frames with rosy fever blush).
         if context.vitalMode == .feverish {
-            let wasTrudging: Bool = if case .feverRest(_, let t) = previous, t != nil { true } else { false }
-            if !wasTrudging && span >= 60 && Double.random(in: 0...1, using: &rng) < 0.55 {
+            let justWalked: Bool = switch previous {
+            case .targetStroll, .vitalBurst, .shyScoot, .wallSlide, .parachuteDrop, .propellerFlight:
+                true
+            default:
+                false
+            }
+            if !justWalked && span >= 60 && Double.random(in: 0...1, using: &rng) < 0.52 {
                 let target = pickNearbyDestination(
                     from: context.currentX,
                     minX: context.floorMinX,
                     maxX: context.floorMaxX,
-                    minDist: 55,
-                    maxDist: 145,
+                    minDist: 60,
+                    maxDist: 165,
                     rng: &rng
                 )
-                return (.feverRest(remaining: Double.random(in: 2.8...4.8, using: &rng), trudgeTargetX: target), 0)
+                return (
+                    .targetStroll(targetX: target, speedScale: CGFloat.random(in: 0.62...0.80, using: &rng), midHopAtDistance: nil),
+                    0
+                )
             } else {
-                return (.feverRest(remaining: Double.random(in: 2.5...4.5, using: &rng), trudgeTargetX: nil), 0)
+                return (.feverRest(remaining: Double.random(in: 2.6...4.8, using: &rng)), 0)
             }
         }
 

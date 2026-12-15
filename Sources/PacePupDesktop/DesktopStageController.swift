@@ -427,9 +427,16 @@ public final class DesktopStageController {
         if input.mode != prevMode {
             for instID in orderedInstanceIDs {
                 guard let inst = instances[instID], !inst.isDragging else { continue }
-                if case .parachuteDrop = inst.routine { continue }
+                switch inst.routine {
+                case .parachuteDrop, .propellerFlight, .wallClimb, .wallPeek, .wallSlide, .digDock, .pluckDockIcon, .approachDockSlot:
+                    continue
+                default:
+                    break
+                }
                 if input.mode == .feverish {
-                    inst.routine = .feverRest(remaining: Double.random(in: 3.0...5.5), trudgeTargetX: nil)
+                    if case .cozySit = inst.routine {
+                        inst.routine = .feverRest(remaining: Double.random(in: 2.6...4.6))
+                    }
                 } else if input.mode == .networkSprint, inst.burstCooldown <= 0 {
                     if case .cozySit(let rem) = inst.routine, rem > 1.2 {
                         inst.routine = .cozySit(remaining: 0.25)
@@ -1459,33 +1466,19 @@ public final class DesktopStageController {
             transform.hopOffsetY = abs(sin(CGFloat(inst.frameCursor) * .pi)) * 3.4
             inst.routine = .vitalBurst(targetX: target, remaining: rem)
 
-        case .feverRest(let remaining, let trudgeTarget):
+        case .feverRest(let remaining):
+            // Strictly stationary panting rest - NEVER alters `inst.position.x` while sitting in `.fever` pose!
             inst.currentAnimation = .fever
+            inst.frameCursor += dt * 2.6
             let pant = CGFloat(sin(inst.vitalPhase * 4.2)) * 0.026
             transform.scaleY *= (1.0 + pant)
             transform.scaleX *= (1.0 - pant * 0.5)
-
-            var nextTarget = trudgeTarget
-            if let t = trudgeTarget {
-                let clamped = min(max(floorMinX, t), floorMaxX)
-                let delta = clamped - inst.position.x
-                if abs(delta) <= 2.5 {
-                    nextTarget = nil
-                } else {
-                    inst.facingRight = delta > 0
-                    let step = min(abs(delta), 26.0 * CGFloat(dt))
-                    inst.position.x += (delta > 0 ? step : -step)
-                    inst.frameCursor += dt * 4.0
-                }
-            } else {
-                inst.frameCursor += dt * 2.6
-            }
 
             let rem = remaining - dt
             if rem <= 0 {
                 transitionToNextRoutine(inst, floorMinX: floorMinX, floorMaxX: floorMaxX, floorY: floorY, ceilingMaxY: ceilingMaxY)
             } else {
-                inst.routine = .feverRest(remaining: rem, trudgeTargetX: nextTarget)
+                inst.routine = .feverRest(remaining: rem)
             }
 
         case .playfulHop(let elapsed, let total, let hops, let driftVx):

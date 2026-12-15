@@ -351,4 +351,36 @@ struct DesktopBehaviorTests {
         #expect(leftSlot.dockEdge == .left)
         #expect(leftSlot.dockSeamAnchor.x == 68)
     }
+
+    @Test("Feverish mode alternates stationary feverRest with leg-animated targetStroll (never sliding while sitting)")
+    func feverishUsesRealWalkForHorizontalMotion() {
+        var rng = SeededRNG(state: 909)
+        let ctx = PupDecisionContext(
+            currentX: 640,
+            floorMinX: 0,
+            floorMaxX: 1400,
+            floorY: 70,
+            ceilingMaxY: 920,
+            isOnWindowPerch: false,
+            vitalMode: .feverish,
+            feverLevel: 0.9,
+            burstCooldownRemaining: 0
+        )
+
+        var sawStationaryRest = false
+        var sawAnimatedWalk = false
+        for _ in 0..<50 {
+            let decision = PupBehaviorPlanner.chooseNextRoutine(after: .feverRest(remaining: 0), context: ctx, rng: &rng)
+            switch decision.routine {
+            case .feverRest:
+                sawStationaryRest = true
+            case .targetStroll(_, let speedScale, _):
+                sawAnimatedWalk = true
+                #expect(speedScale <= 0.85)
+            default:
+                Issue.record("Unexpected feverish routine: \(decision.routine)")
+            }
+        }
+        #expect(sawStationaryRest && sawAnimatedWalk)
+    }
 }
