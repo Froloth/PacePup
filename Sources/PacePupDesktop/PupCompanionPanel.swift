@@ -370,6 +370,7 @@ public final class PupCompanionPanel: NSPanel {
         hasShadow = false
         hidesOnDeactivate = false
         isFloatingPanel = true
+        becomesKeyOnlyIfNeeded = true
         level = Self.companionWindowLevel
         isMovableByWindowBackground = false
         animationBehavior = .none

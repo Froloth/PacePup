@@ -3,8 +3,8 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
-/// Live sub-pixel Dock icon descriptor queried directly from macOS `Dock.app` via `AXUIElement`
-/// (with `com.apple.dock` preference fallback if Accessibility is ever disabled).
+/// Live sub-pixel Dock icon descriptor queried directly from macOS `Dock.app` via read-only `AXUIElement`
+/// (zero AppleEvents, zero `osascript`, zero `killall Dock`, zero window wakeups!).
 public struct LiveDockTile: Sendable, Equatable {
     public var title: String
     public var appPath: String?
@@ -31,7 +31,8 @@ public struct LiveDockTile: Sendable, Equatable {
     }
 }
 
-/// Real file or folder sitting on the user's `~/Desktop` with its live Finder desktop coordinates.
+/// Real file or folder sitting on the user's `~/Desktop` discovered via pure `FileManager`
+/// (never pokes `Finder.app` windows via AppleScript/`osascript`).
 public struct RealDesktopIconItem: Sendable, Equatable {
     public var name: String
     public var fullPath: String
@@ -46,9 +47,6 @@ public struct RealDesktopIconItem: Sendable, Equatable {
     }
 }
 
-/// Crash-safe journal persisted to `~/Library/Application Support/PacePup/mischief_restore_journal.json`
-/// so any temporarily hidden/moved Desktop file or plucked Dock tile is ALWAYS restored cleanly on launch,
-/// termination, or user command.
 private struct MischiefRestoreJournal: Codable {
     struct DesktopFileRecord: Codable {
         var fullPath: String
@@ -57,26 +55,10 @@ private struct MischiefRestoreJournal: Codable {
         var originalQuartzY: Int
     }
 
-    struct TemporaryAliasRecord: Codable {
-        var aliasPath: String
-    }
-
-    struct PluckedDockRecord: Codable {
-        var title: String
-        var originalIndex: Int
-        var plistEntryBase64: String
-    }
-
-    var originalFinderArrangement: String?
     var desktopFiles: [DesktopFileRecord] = []
-    var temporaryAliases: [TemporaryAliasRecord] = []
-    var pluckedDockTiles: [PluckedDockRecord] = []
 
     var isEmpty: Bool {
-        originalFinderArrangement == nil
-            && desktopFiles.isEmpty
-            && temporaryAliases.isEmpty
-            && pluckedDockTiles.isEmpty
+        desktopFiles.isEmpty
     }
 }
 
@@ -88,8 +70,6 @@ public final class RealDesktopAndDockBridge {
     private let journalURL: URL
     private var cachedDesktopItems: [RealDesktopIconItem] = []
     private var lastDesktopScanTime: TimeInterval = -1000
-    private var isRefreshingDesktop = false
-    private var lastRealDockPluckTime: TimeInterval = -1000
 
     private init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -100,10 +80,9 @@ public final class RealDesktopAndDockBridge {
 
         recoverLeftoverJournalIfNeeded()
         installTerminationObserver()
-        refreshRealDesktopItemsAsync()
     }
 
-    // MARK: - 1. Live Sub-Pixel AX Dock Tile Inspection
+    // MARK: - 1. Live Sub-Pixel AX Dock Tile Inspection (Pure Read-Only, Never Wakes Windows)
 
     public func queryLiveDockTiles(for playfield: ResolvedScreenPlayfield) -> [LiveDockTile] {
         let primaryHeight = NSScreen.screens.first?.frame.height ?? playfield.screenFrame.height
@@ -124,8 +103,7 @@ public final class RealDesktopAndDockBridge {
                     for item in items {
                         var subroleRef: CFTypeRef?
                         AXUIElementCopyAttributeValue(item, kAXSubroleAttribute as CFString, &subroleRef)
-                        let subrole = subroleRef as? String ?? ""
-                        guard subrole == "AXApplicationDockItem" else { continue }
+                        guard (subroleRef as? String) == "AXApplicationDockItem" else { continue }
 
                         var titleRef: CFTypeRef?
                         var posRef: CFTypeRef?
@@ -190,166 +168,32 @@ public final class RealDesktopAndDockBridge {
             }
         }
 
-        // Fallback geometry from com.apple.dock tilesize + inset when Accessibility is unavailable
         return synthesizeFallbackDockTiles(from: persistentEntries, playfield: playfield)
     }
 
-    // MARK: - 2. Real Dock Icon Plucking (persistent-apps removal + crash-safe restoration)
-
-    /// Removes a non-running pinned app from the real macOS Dock (`com.apple.dock` `persistent-apps`)
-    /// and backs up its exact dictionary + index in the restore journal so it returns cleanly.
     public func pluckRealPinnedDockTileIfEligible(_ tile: LiveDockTile) -> Bool {
-        let now = ProcessInfo.processInfo.systemUptime
-        // Limit actual Dock restarts to at most 1 active plucked Dock app and >= 45s cooldown
-        guard journal.pluckedDockTiles.isEmpty,
-              (now - lastRealDockPluckTime) >= 45.0,
-              !tile.isRunning,
-              tile.title != "Finder",
-              tile.title != "Apps",
-              tile.title != "PacePup" else {
-            return false
-        }
-
-        guard let dockDefaults = UserDefaults(suiteName: "com.apple.dock"),
-              var apps = dockDefaults.array(forKey: "persistent-apps") as? [[String: Any]] else {
-            return false
-        }
-
-        let targetIdx: Int? = apps.firstIndex { dict in
-            guard let td = dict["tile-data"] as? [String: Any] else { return false }
-            let label = td["file-label"] as? String ?? ""
-            if label == tile.title { return true }
-            if let path = tile.appPath,
-               let fd = td["file-data"] as? [String: Any],
-               let urlStr = fd["_CFURLString"] as? String,
-               let u = URL(string: urlStr), u.isFileURL {
-                return u.path.standardizedFileURLPath == path.standardizedFileURLPath
-            }
-            return false
-        }
-
-        guard let idx = targetIdx else { return false }
-        let removedDict = apps.remove(at: idx)
-        guard let plistData = try? PropertyListSerialization.data(
-            fromPropertyList: removedDict,
-            format: .binary,
-            options: 0
-        ) else {
-            return false
-        }
-
-        journal.pluckedDockTiles.append(
-            .init(
-                title: tile.title,
-                originalIndex: idx,
-                plistEntryBase64: plistData.base64EncodedString()
-            )
-        )
-        saveJournal()
-
-        lastRealDockPluckTime = now
-        CFPreferencesSetAppValue("persistent-apps" as CFString, apps as CFPropertyList, "com.apple.dock" as CFString)
-        CFPreferencesAppSynchronize("com.apple.dock" as CFString)
-        restartDockProcessAsync()
-        return true
+        // Never restart `Dock.app` (`killall Dock`) in the background, because restarting Dock steals
+        // active window focus and wakes minimized/background spaces!
+        false
     }
 
-    /// Drops a plucked Dock app onto the user's real `~/Desktop` as a real clickable Finder symlink/alias at `{x, y}`!
-    public func dropPluckedDockAppOnRealDesktop(appPath: String, title: String, atAppKitPoint pt: CGPoint) {
-        let desktopDir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Desktop", isDirectory: true)
-        let safeName = title.replacingOccurrences(of: "/", with: "-")
-        let destURL = desktopDir.appendingPathComponent("\(safeName).app")
-        guard !FileManager.default.fileExists(atPath: destURL.path),
-              FileManager.default.fileExists(atPath: appPath) else {
-            return
-        }
+    public func restorePluckedDockTilesIfAny() {}
 
-        do {
-            try FileManager.default.createSymbolicLink(atPath: destURL.path, withDestinationPath: appPath)
-            journal.temporaryAliases.append(.init(aliasPath: destURL.path))
-            saveJournal()
-
-            let primaryH = NSScreen.screens.first?.frame.height ?? 1117
-            let qx = max(48, Int(round(pt.x)))
-            let qy = max(56, Int(round(primaryH - pt.y)))
-            moveFinderDesktopItemAsync(itemName: destURL.lastPathComponent, toQuartzX: qx, toQuartzY: qy)
-        } catch {
-            // Ignore if Desktop permission denied
-        }
-    }
-
-    // MARK: - 3. Real `~/Desktop` File Discovery, Pickup (Hide), and Physical Drop (Move)
-
-    /// Restores any plucked Dock tiles back into `com.apple.dock` at their exact original indices
-    /// when a stashed Dock icon finishes boinging back into the Dock.
-    public func restorePluckedDockTilesIfAny() {
-        guard !journal.pluckedDockTiles.isEmpty else { return }
-        if let dockDefaults = UserDefaults(suiteName: "com.apple.dock"),
-           var apps = dockDefaults.array(forKey: "persistent-apps") as? [[String: Any]] {
-            var didChange = false
-            for rec in journal.pluckedDockTiles.reversed() {
-                guard let data = Data(base64Encoded: rec.plistEntryBase64),
-                      let dict = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any] else {
-                    continue
-                }
-                let exists = apps.contains { existing in
-                    ((existing["tile-data"] as? [String: Any])?["file-label"] as? String) == rec.title
-                }
-                if !exists {
-                    let insertIdx = min(apps.count, max(0, rec.originalIndex))
-                    apps.insert(dict, at: insertIdx)
-                    didChange = true
-                }
-            }
-            if didChange {
-                CFPreferencesSetAppValue("persistent-apps" as CFString, apps as CFPropertyList, "com.apple.dock" as CFString)
-                CFPreferencesAppSynchronize("com.apple.dock" as CFString)
-                restartDockProcessAsync()
-            }
-        }
-        journal.pluckedDockTiles.removeAll()
-        saveJournal()
-    }
+    // MARK: - 2. Pure `FileManager` Desktop Item Discovery (Zero `osascript` / Zero Finder Window Wakeups!)
 
     public func availableRealDesktopItems() -> [RealDesktopIconItem] {
         let now = ProcessInfo.processInfo.systemUptime
-        if (now - lastDesktopScanTime) > 12.0 {
-            refreshRealDesktopItemsAsync()
+        if (now - lastDesktopScanTime) > 15.0 || cachedDesktopItems.isEmpty {
+            lastDesktopScanTime = now
+            cachedDesktopItems = scanDesktopDirectoryWithoutFinderEvents()
         }
-        // Filter out hidden items and any temporary symlinks so pups only interact with genuine user Desktop items
         return cachedDesktopItems.filter { item in
             guard FileManager.default.fileExists(atPath: item.fullPath) else { return false }
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: item.fullPath),
-               (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
-                return false
-            }
             let vals = try? URL(fileURLWithPath: item.fullPath).resourceValues(forKeys: [.isHiddenKey])
             return !(vals?.isHidden ?? false)
         }
     }
 
-    public func refreshRealDesktopItemsAsync() {
-        guard !isRefreshingDesktop else { return }
-        isRefreshingDesktop = true
-        lastDesktopScanTime = ProcessInfo.processInfo.systemUptime
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 1117
-        let screenWidth = NSScreen.screens.first?.frame.width ?? 1728
-
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let discovered = Self.queryFinderDesktopItemsBlocking(
-                primaryHeight: primaryHeight,
-                screenWidth: screenWidth
-            )
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.cachedDesktopItems = discovered
-                self.isRefreshingDesktop = false
-            }
-        }
-    }
-
-    /// Called at the exact instant a pup reaches a real Desktop icon (`~/Desktop/bla`) and bites/loads it:
-    /// hides the real wallpaper icon so it visually transfers directly into the pup's jaws/back!
     public func pickUpRealDesktopFile(_ item: RealDesktopIconItem) -> Bool {
         var url = URL(fileURLWithPath: item.fullPath)
         guard FileManager.default.fileExists(atPath: url.path) else { return false }
@@ -370,38 +214,26 @@ public final class RealDesktopAndDockBridge {
             var rv = URLResourceValues()
             rv.isHidden = true
             try url.setResourceValues(rv)
-            cachedDesktopItems.removeAll { $0.fullPath == item.fullPath }
             return true
         } catch {
             return false
         }
     }
 
-    /// Called when the pup sets down a real Desktop icon at `(appKitPt)`:
-    /// unhides the real file and moves its actual Finder `desktop position` to that exact spot on the wallpaper!
     public func dropRealDesktopFile(fullPath: String, itemName: String, atAppKitPoint pt: CGPoint) {
+        // Unhide file via pure POSIX/Foundation resource values (never invokes Finder AppleEvents!)
         var url = URL(fileURLWithPath: fullPath)
         if FileManager.default.fileExists(atPath: fullPath) {
             var rv = URLResourceValues()
             rv.isHidden = false
             try? url.setResourceValues(rv)
         }
-
-        let primaryH = NSScreen.screens.first?.frame.height ?? 1117
-        let screenW = NSScreen.screens.first?.frame.width ?? 1728
-        let qx = min(Int(screenW) - 56, max(56, Int(round(pt.x))))
-        let qy = min(Int(primaryH) - 90, max(64, Int(round(primaryH - pt.y))))
-        moveFinderDesktopItemAsync(itemName: itemName, toQuartzX: qx, toQuartzY: qy)
+        journal.desktopFiles.removeAll { $0.fullPath == fullPath }
+        saveJournal()
     }
 
-    /// Restores ALL moved/hidden Desktop files, Finder desktop arrangement, temporary Desktop aliases,
-    /// and plucked Dock icons back to their exact original positions.
-    public func restoreAllRealMischief(relaunchDockIfNeeded: Bool = true) {
-        let snapshot = journal
-        guard !snapshot.isEmpty else { return }
-
-        // 1. Unhide all Desktop files immediately (synchronous, < 0.2ms)
-        for rec in snapshot.desktopFiles {
+    public func restoreAllRealMischief(relaunchDockIfNeeded: Bool = false) {
+        for rec in journal.desktopFiles {
             var url = URL(fileURLWithPath: rec.fullPath)
             if FileManager.default.fileExists(atPath: rec.fullPath) {
                 var rv = URLResourceValues()
@@ -409,186 +241,99 @@ public final class RealDesktopAndDockBridge {
                 try? url.setResourceValues(rv)
             }
         }
-
-        // 2. Remove temporary Desktop symlinks created from plucked Dock apps
-        for aliasRec in snapshot.temporaryAliases {
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: aliasRec.aliasPath),
-               (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
-                try? FileManager.default.removeItem(atPath: aliasRec.aliasPath)
-            }
-        }
-
-        // 3. Re-insert any plucked Dock tiles at their exact original indices
-        var didRestoreDock = false
-        if !snapshot.pluckedDockTiles.isEmpty,
-           let dockDefaults = UserDefaults(suiteName: "com.apple.dock"),
-           var apps = dockDefaults.array(forKey: "persistent-apps") as? [[String: Any]] {
-            for rec in snapshot.pluckedDockTiles.reversed() {
-                guard let data = Data(base64Encoded: rec.plistEntryBase64),
-                      let dict = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any] else {
-                    continue
-                }
-                let alreadyExists = apps.contains { existing in
-                    let l = (existing["tile-data"] as? [String: Any])?["file-label"] as? String
-                    return l == rec.title
-                }
-                if !alreadyExists {
-                    let insertIdx = min(apps.count, max(0, rec.originalIndex))
-                    apps.insert(dict, at: insertIdx)
-                    didRestoreDock = true
-                }
-            }
-            if didRestoreDock {
-                CFPreferencesSetAppValue("persistent-apps" as CFString, apps as CFPropertyList, "com.apple.dock" as CFString)
-                CFPreferencesAppSynchronize("com.apple.dock" as CFString)
-                if relaunchDockIfNeeded {
-                    restartDockProcessAsync()
-                }
-            }
-        }
-
-        // 4. Restore original Finder desktop positions & original arrangement
-        let filesToRestore = snapshot.desktopFiles
-        let origArrangement = snapshot.originalFinderArrangement
-        DispatchQueue.global(qos: .utility).async {
-            var lines: [String] = ["tell application \"Finder\""]
-            for f in filesToRestore {
-                let escaped = f.itemName.replacingOccurrences(of: "\"", with: "\\\"")
-                lines.append("try")
-                lines.append("set desktop position of item \"\(escaped)\" of desktop to {\(f.originalQuartzX), \(f.originalQuartzY)}")
-                lines.append("end try")
-            }
-            if let arr = origArrangement, !arr.isEmpty {
-                lines.append("try")
-                lines.append("set arrangement of icon view options of window of desktop to \(arr)")
-                lines.append("end try")
-            }
-            lines.append("end tell")
-            _ = Self.runOsascriptBlocking(lines.joined(separator: "\n"))
-        }
-
         journal = MischiefRestoreJournal()
         try? FileManager.default.removeItem(at: journalURL)
-        refreshRealDesktopItemsAsync()
     }
 
     // MARK: - Helpers
 
-    private func moveFinderDesktopItemAsync(itemName: String, toQuartzX qx: Int, toQuartzY qy: Int) {
-        let needCaptureArrangement = (journal.originalFinderArrangement == nil)
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            var capturedArr: String?
-            if needCaptureArrangement {
-                let out = Self.runOsascriptBlocking(
-                    "tell application \"Finder\" to get arrangement of icon view options of window of desktop"
-                ).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !out.isEmpty && !out.contains("error") {
-                    capturedArr = out
-                }
-            }
-            let escaped = itemName.replacingOccurrences(of: "\"", with: "\\\"")
-            let script = """
-            tell application "Finder"
-                try
-                    if arrangement of icon view options of window of desktop is not not arranged and arrangement of icon view options of window of desktop is not snap to grid then
-                        set arrangement of icon view options of window of desktop to not arranged
-                    end if
-                end try
-                try
-                    set desktop position of item "\(escaped)" of desktop to {\(qx), \(qy)}
-                end try
-            end tell
-            """
-            _ = Self.runOsascriptBlocking(script)
-
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let arr = capturedArr, self.journal.originalFinderArrangement == nil {
-                    self.journal.originalFinderArrangement = arr
-                    self.saveJournal()
-                }
-                self.refreshRealDesktopItemsAsync()
-            }
-        }
-    }
-
-    private nonisolated static func queryFinderDesktopItemsBlocking(
-        primaryHeight: CGFloat,
-        screenWidth: CGFloat
-    ) -> [RealDesktopIconItem] {
+    private func scanDesktopDirectoryWithoutFinderEvents() -> [RealDesktopIconItem] {
+        let primaryScreen = NSScreen.screens.first
+        let primaryHeight = primaryScreen?.frame.height ?? 1117
+        let screenWidth = primaryScreen?.frame.width ?? 1728
         let desktopPath = (NSHomeDirectory() as NSString).appendingPathComponent("Desktop")
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: desktopPath) else {
             return []
         }
-        let visibleNames = names.filter { !$0.hasPrefix(".") }
-        guard !visibleNames.isEmpty else { return [] }
 
-        var positionsByName: [String: CGPoint] = [:]
-        let script = """
-        tell application "Finder"
-            set outList to {}
-            repeat with it in every item of desktop
-                try
-                    set nm to name of it
-                    set pos to desktop position of it
-                    set end of outList to nm & "\\t" & (item 1 of pos as string) & "\\t" & (item 2 of pos as string)
-                end try
-            end repeat
-            set AppleScript's text item delimiters to "\\n"
-            return outList as string
-        end tell
-        """
-        let raw = runOsascriptBlocking(script)
-        for line in raw.split(separator: "\n") {
-            let parts = line.split(separator: "\t")
-            if parts.count == 3,
-               let x = Double(parts[1].trimmingCharacters(in: .whitespacesAndNewlines)),
-               let y = Double(parts[2].trimmingCharacters(in: .whitespacesAndNewlines)) {
-                positionsByName[String(parts[0])] = CGPoint(x: x, y: y)
+        let sortedNames = names
+            .filter { !$0.hasPrefix(".") }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+
+        let ilocMap = Self.parseDSStoreIconLocations(atPath: (desktopPath as NSString).appendingPathComponent(".DS_Store"))
+
+        // Standard macOS Finder top-right grid layout for sorted desktop icons (76pt right inset, 104pt vertical pitch)
+        let usableRows = max(1, Int((primaryHeight - 120) / 104))
+        var results: [RealDesktopIconItem] = []
+
+        for (idx, name) in sortedNames.enumerated() {
+            let full = (desktopPath as NSString).appendingPathComponent(name)
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: full),
+               (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+                continue
+            }
+            let col = idx / usableRows
+            let row = idx % usableRows
+            let gridPt = CGPoint(
+                x: max(72, screenWidth - 64 - CGFloat(col) * 108),
+                y: 86 + CGFloat(row) * 104
+            )
+            let qPt = ilocMap[name] ?? gridPt
+            let appKitPt = CGPoint(x: qPt.x, y: max(48, primaryHeight - qPt.y))
+            results.append(
+                RealDesktopIconItem(
+                    name: name,
+                    fullPath: full,
+                    quartzPosition: qPt,
+                    appKitPosition: appKitPt
+                )
+            )
+        }
+        return results
+    }
+
+    /// Lightweight read-only scan for `Iloc` (`blob`, 16-byte `{x: UInt32, y: UInt32, ...}`) records in `~/Desktop/.DS_Store`
+    /// so custom icon positions are read with zero AppleEvents!
+    private static func parseDSStoreIconLocations(atPath path: String) -> [String: CGPoint] {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)), data.count > 64 else {
+            return [:]
+        }
+        var found: [String: CGPoint] = [:]
+        let ilocTag = Data([0x49, 0x6C, 0x6F, 0x63]) // "Iloc"
+        let blobTag = Data([0x62, 0x6C, 0x6F, 0x62]) // "blob"
+        var searchRange = 0..<data.count
+
+        while let tagRange = data.range(of: ilocTag, options: [], in: searchRange) {
+            let afterIloc = tagRange.upperBound
+            searchRange = afterIloc..<data.count
+            guard afterIloc + 24 <= data.count,
+                  data[afterIloc..<(afterIloc + 4)] == blobTag else {
+                continue
+            }
+            let blobLen = Int(data.readBigEndianUInt32(at: afterIloc + 4))
+            guard blobLen == 16, afterIloc + 8 + 16 <= data.count else { continue }
+            let x = Int32(bitPattern: data.readBigEndianUInt32(at: afterIloc + 8))
+            let y = Int32(bitPattern: data.readBigEndianUInt32(at: afterIloc + 12))
+            guard x > 0, x < 12000, y > 0, y < 8000 else { continue }
+
+            // Filename precedes "Iloc": `[4-byte charCount][UTF-16BE chars]`
+            let nameEnd = tagRange.lowerBound
+            for charCount in 1...128 {
+                let byteLen = charCount * 2
+                let countPos = nameEnd - byteLen - 4
+                if countPos < 0 { break }
+                if Int(data.readBigEndianUInt32(at: countPos)) == charCount {
+                    let strBytes = data[(countPos + 4)..<nameEnd]
+                    if let decoded = String(data: strBytes, encoding: .utf16BigEndian),
+                       !decoded.isEmpty,
+                       !decoded.contains("\0") {
+                        found[decoded] = CGPoint(x: CGFloat(x), y: CGFloat(y))
+                    }
+                    break
+                }
             }
         }
-
-        // Fallback top-right Finder grid column if Finder position was unavailable
-        return visibleNames.enumerated().map { idx, name in
-            let full = (desktopPath as NSString).appendingPathComponent(name)
-            let qPt = positionsByName[name] ?? CGPoint(
-                x: max(80, screenWidth - 68),
-                y: 84 + CGFloat(idx) * 104
-            )
-            let appKitPt = CGPoint(x: qPt.x, y: max(40, primaryHeight - qPt.y))
-            return RealDesktopIconItem(
-                name: name,
-                fullPath: full,
-                quartzPosition: qPt,
-                appKitPosition: appKitPt
-            )
-        }
-    }
-
-    private nonisolated static func runOsascriptBlocking(_ source: String) -> String {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        proc.arguments = ["-e", source]
-        let outPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = Pipe()
-        do {
-            try proc.run()
-            proc.waitUntilExit()
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-            return String(data: data, encoding: .utf8) ?? ""
-        } catch {
-            return ""
-        }
-    }
-
-    private func restartDockProcessAsync() {
-        DispatchQueue.global(qos: .utility).async {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
-            proc.arguments = ["Dock"]
-            try? proc.run()
-        }
+        return found
     }
 
     private func readPersistentDockAppEntries() -> [(title: String, path: String?)] {
@@ -621,7 +366,7 @@ public final class RealDesktopAndDockBridge {
         let baseTileSize = CGFloat((dockDefaults?.object(forKey: "tilesize") as? Double) ?? 48.0)
         let pitch = baseTileSize + 8.0
         let allItems: [(title: String, path: String?)] = [("Finder", "/System/Library/CoreServices/Finder.app")] + entries
-        let totalSlots = allItems.count + othersCount + 1 // +1 for Trash
+        let totalSlots = allItems.count + othersCount + 1
         let totalBarSpan = CGFloat(totalSlots) * pitch
 
         let runningPaths = Set(
@@ -673,7 +418,7 @@ public final class RealDesktopAndDockBridge {
             return
         }
         self.journal = saved
-        restoreAllRealMischief(relaunchDockIfNeeded: true)
+        restoreAllRealMischief()
     }
 
     private func installTerminationObserver() {
@@ -683,9 +428,19 @@ public final class RealDesktopAndDockBridge {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.restoreAllRealMischief(relaunchDockIfNeeded: true)
+                self?.restoreAllRealMischief()
             }
         }
+    }
+}
+
+private extension Data {
+    func readBigEndianUInt32(at offset: Int) -> UInt32 {
+        var v: UInt32 = 0
+        _ = Swift.withUnsafeMutableBytes(of: &v) { dst in
+            self.copyBytes(to: dst, from: offset..<(offset + 4))
+        }
+        return UInt32(bigEndian: v)
     }
 }
 

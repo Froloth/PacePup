@@ -99,6 +99,12 @@ private final class DockEmptySlotGhostView: NSView {
 }
 
 @MainActor
+private final class NonActivatingOverlayPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
 public final class StashedDesktopLootEntry {
     public let item: CarriedLootItem
     public var position: CGPoint
@@ -115,7 +121,7 @@ public final class StashedDesktopLootEntry {
         self.position = position
         self.remainingLifetime = lifetime
         let size = CGSize(width: 82, height: 62)
-        let p = NSPanel(
+        let p = NonActivatingOverlayPanel(
             contentRect: NSRect(origin: position, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
@@ -126,6 +132,7 @@ public final class StashedDesktopLootEntry {
         p.hasShadow = false
         p.hidesOnDeactivate = false
         p.isFloatingPanel = true
+        p.becomesKeyOnlyIfNeeded = true
         p.level = PupCompanionPanel.companionWindowLevel
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         p.ignoresMouseEvents = true
