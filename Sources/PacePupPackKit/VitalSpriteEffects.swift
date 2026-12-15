@@ -66,6 +66,35 @@ public struct VitalVisualParameters: Sendable, Equatable {
 }
 
 public enum VitalSpriteEffects {
+    private struct FrameCacheKey: Hashable {
+        let imageID: ObjectIdentifier
+        let facingRight: Bool
+        let drawsShadow: Bool
+        let feverBucket: Int
+    }
+
+    private final class FrameCacheBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var dict: [FrameCacheKey: CGImage] = [:]
+
+        func get(_ key: FrameCacheKey) -> CGImage? {
+            lock.lock()
+            defer { lock.unlock() }
+            return dict[key]
+        }
+
+        func set(_ image: CGImage, for key: FrameCacheKey) {
+            lock.lock()
+            defer { lock.unlock() }
+            if dict.count > 192 {
+                dict.removeAll(keepingCapacity: true)
+            }
+            dict[key] = image
+        }
+    }
+
+    private static let frameCache = FrameCacheBox()
+
     /// Composites directional flip, subtle ground contact shadow, and smooth alpha-masked
     /// warm blush tinting strictly inside the hand-illustrated character silhouette.
     /// Never draws crude procedural shapes or toast overlays outside the artwork.
@@ -73,6 +102,16 @@ public enum VitalSpriteEffects {
         baseImage: CGImage,
         parameters: VitalVisualParameters
     ) -> CGImage {
+        let feverBucket = parameters.feverLevel <= 0.10 ? 0 : Int(round(parameters.feverLevel * 16.0))
+        let cacheKey = FrameCacheKey(
+            imageID: ObjectIdentifier(baseImage),
+            facingRight: parameters.facingRight,
+            drawsShadow: parameters.drawsGroundShadow,
+            feverBucket: feverBucket
+        )
+        if let cached = frameCache.get(cacheKey) {
+            return cached
+        }
         let width = baseImage.width
         let height = baseImage.height
         guard width > 0, height > 0,
@@ -117,7 +156,11 @@ public enum VitalSpriteEffects {
             ctx.restoreGState()
         }
 
-        return ctx.makeImage() ?? baseImage
+        if let out = ctx.makeImage() {
+            frameCache.set(out, for: cacheKey)
+            return out
+        }
+        return baseImage
     }
 
     public static func applyFeverTintIfNeeded(

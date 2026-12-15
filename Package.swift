@@ -38,6 +38,7 @@ let package = Package(
             dependencies: ["PacePupTelemetry", "PacePupPackKit"],
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("ApplicationServices"),
                 .linkedFramework("QuartzCore")
             ]
         ),

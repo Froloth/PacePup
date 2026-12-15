@@ -3,20 +3,90 @@ import CoreGraphics
 import Foundation
 import PacePupPackKit
 
-/// Renders cel-shaded `#3B2820` outlined propeller hats, carried Dock/Desktop icons in the pup's mouth,
-/// and Dock digging / icon-plucking particles & strain effects matching PacePup's hand-illustrated style.
+/// How the character physically hauls a stolen Dock or Desktop icon (never a flat sticker!).
+public enum CarryGripStyle: String, Codable, Sendable, Equatable {
+    /// Gripped by the corner inside the pup's jaws with upper-muzzle bite pinch & inertia swing.
+    case inMouth
+    /// Strapped securely onto the pup's back/shoulders with a cel-shaded harness strap!
+    case onBack
+    /// Clutched tightly between both front paws while flying with a propeller or parachute!
+    case huggedInPaws
+}
+
+/// Character-specific anatomical anchors measured directly from the 160x160 sprite artwork
+/// (`u` = horizontal 0..1 when `facingRight == true`, `v` = bottom-up 0..1).
+public struct CharacterAnatomyAnchors: Sendable, Equatable {
+    public var isBiped: Bool
+    public var headCrownUV: CGPoint
+    public var mouthUV: CGPoint
+    public var backSaddleUV: CGPoint
+    public var hugBellyUV: CGPoint
+
+    public static func forCharacter(_ id: String) -> CharacterAnatomyAnchors {
+        switch id {
+        case "leo":
+            return CharacterAnatomyAnchors(
+                isBiped: true,
+                headCrownUV: CGPoint(x: 0.54, y: 0.80),
+                mouthUV: CGPoint(x: 0.64, y: 0.49),
+                backSaddleUV: CGPoint(x: 0.31, y: 0.48),
+                hugBellyUV: CGPoint(x: 0.56, y: 0.36)
+            )
+        case "pipo":
+            return CharacterAnatomyAnchors(
+                isBiped: true,
+                headCrownUV: CGPoint(x: 0.53, y: 0.85),
+                mouthUV: CGPoint(x: 0.65, y: 0.51),
+                backSaddleUV: CGPoint(x: 0.30, y: 0.49),
+                hugBellyUV: CGPoint(x: 0.56, y: 0.36)
+            )
+        case "momo":
+            return CharacterAnatomyAnchors(
+                isBiped: false,
+                headCrownUV: CGPoint(x: 0.61, y: 0.78),
+                mouthUV: CGPoint(x: 0.70, y: 0.47),
+                backSaddleUV: CGPoint(x: 0.36, y: 0.47),
+                hugBellyUV: CGPoint(x: 0.57, y: 0.37)
+            )
+        default: // "boksili" & custom quadruped packs
+            return CharacterAnatomyAnchors(
+                isBiped: false,
+                headCrownUV: CGPoint(x: 0.59, y: 0.84),
+                mouthUV: CGPoint(x: 0.74, y: 0.50),
+                backSaddleUV: CGPoint(x: 0.37, y: 0.48),
+                hugBellyUV: CGPoint(x: 0.57, y: 0.37)
+            )
+        }
+    }
+
+    public func point(in spriteRect: CGRect, uv: CGPoint, facingRight: Bool) -> CGPoint {
+        let u = facingRight ? uv.x : (1.0 - uv.x)
+        return CGPoint(
+            x: spriteRect.minX + spriteRect.width * u,
+            y: spriteRect.minY + spriteRect.height * uv.y
+        )
+    }
+}
+
+/// Renders cel-shaded `#3B2820` outlined propeller hats centered on each character's actual head crown,
+/// physically strapped backpack / jaw-bitten / paw-hugged icons with depth layering, and Dock digging/plucking effects.
 public enum PropellerAndMischiefRenderer {
-    // MARK: - 1. Cel-Shaded Propeller Hat
+    // MARK: - 1. Cel-Shaded Propeller Hat (Anchored to Character Head Crown)
 
     public static func drawPropellerHat(
         in ctx: CGContext,
         spriteRect: CGRect,
+        characterID: String = "boksili",
+        facingRight: Bool = true,
         accentHex: String,
         deployProgress: CGFloat,
         rotorAngle: CGFloat,
         spinIntensity: CGFloat
     ) {
         let scale = min(1.0, max(0.25, deployProgress))
+        let anatomy = CharacterAnatomyAnchors.forCharacter(characterID)
+        let crownPt = anatomy.point(in: spriteRect, uv: anatomy.headCrownUV, facingRight: facingRight)
+
         let ink = RGBAColor(hex: "#3B2820").cgColor
         let accent = RGBAColor(hex: accentHex)
         let cream = RGBAColor(hex: "#FFFBEB").cgColor
@@ -28,11 +98,10 @@ public enum PropellerAndMischiefRenderer {
             alpha: 1.0
         )
 
-        // Anchor snugly atop the pup's head crown
-        let headCenterX = spriteRect.midX
-        let capBaseY = spriteRect.maxY - spriteRect.height * 0.14
-        let capW = spriteRect.width * 0.34 * scale
-        let capH = spriteRect.height * 0.14 * scale
+        let headCenterX = crownPt.x
+        let capBaseY = crownPt.y
+        let capW = spriteRect.width * 0.32 * scale
+        let capH = spriteRect.height * 0.13 * scale
 
         ctx.saveGState()
         ctx.setLineCap(.round)
@@ -40,7 +109,7 @@ public enum PropellerAndMischiefRenderer {
 
         let lineW = max(1.8, spriteRect.width * 0.026)
 
-        // 1. Cap dome (semi-ellipse)
+        // 1. Cap dome
         let capRect = CGRect(x: headCenterX - capW * 0.5, y: capBaseY - capH * 0.25, width: capW, height: capH * 1.35)
         let dome = CGMutablePath()
         dome.move(to: CGPoint(x: capRect.minX, y: capBaseY))
@@ -59,7 +128,6 @@ public enum PropellerAndMischiefRenderer {
         ctx.setFillColor(softAccent)
         ctx.fillPath()
 
-        // Cream center panel stripe inside cap dome
         ctx.saveGState()
         ctx.addPath(dome)
         ctx.clip()
@@ -104,20 +172,8 @@ public enum PropellerAndMischiefRenderer {
             ctx.setStrokeColor(CGColor(srgbRed: 0.23, green: 0.16, blue: 0.13, alpha: blurAlpha * 0.9))
             ctx.setLineWidth(1.2)
             ctx.strokeEllipse(in: blurRect)
-
-            // Subtle downward air-wash arc beneath spinning blades
-            let washY = capBaseY + capH * 0.55
-            ctx.setStrokeColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: min(0.45, spinIntensity * 0.4)))
-            ctx.setLineWidth(1.5)
-            ctx.move(to: CGPoint(x: headCenterX - maxBladeSpan * 0.65, y: washY))
-            ctx.addQuadCurve(
-                to: CGPoint(x: headCenterX + maxBladeSpan * 0.65, y: washY),
-                control: CGPoint(x: headCenterX, y: washY - 4.0)
-            )
-            ctx.strokePath()
         }
 
-        // Foreshortened left/right blades driven by cos(rotorAngle)
         let proj = cos(rotorAngle)
         let span = max(maxBladeSpan * 0.22, abs(proj) * maxBladeSpan)
         let leftBlade = CGRect(
@@ -144,7 +200,6 @@ public enum PropellerAndMischiefRenderer {
             ctx.strokeEllipse(in: bladeRect)
         }
 
-        // 4. Top hub finial bead
         let hubR = max(2.8, spriteRect.width * 0.038 * scale)
         let hubRect = CGRect(x: headCenterX - hubR, y: mastTopY - hubR * 0.85, width: hubR * 2, height: hubR * 1.7)
         ctx.setFillColor(gold)
@@ -156,77 +211,266 @@ public enum PropellerAndMischiefRenderer {
         ctx.restoreGState()
     }
 
-    // MARK: - 2. Carried Dock / Desktop Icon in Mouth
+    // MARK: - 2. Physical Carrying: Backpack Saddle (Behind/On Back), Real Jaw Bite, and Paw Hug
 
     public static func carriedLootRect(
         for spriteRect: CGRect,
+        characterID: String = "boksili",
+        gripStyle: CarryGripStyle = .inMouth,
         facingRight: Bool,
         hasLabel: Bool
     ) -> CGRect {
-        let iconSize = max(24.0, spriteRect.width * 0.36)
+        let anatomy = CharacterAnatomyAnchors.forCharacter(characterID)
+        let iconSize = max(25.0, spriteRect.width * 0.35)
         let dir: CGFloat = facingRight ? 1.0 : -1.0
-        let mouthX = spriteRect.midX + dir * (spriteRect.width * 0.26)
-        let mouthY = spriteRect.minY + spriteRect.height * 0.30
-        let extraBottom: CGFloat = hasLabel ? 14.0 : 2.0
-        let extraSide: CGFloat = hasLabel ? 12.0 : 2.0
-        return CGRect(
-            x: mouthX - iconSize * 0.5 - extraSide,
-            y: mouthY - iconSize * 0.5 - extraBottom,
-            width: iconSize + extraSide * 2,
-            height: iconSize + extraBottom + 2
-        )
+
+        switch gripStyle {
+        case .onBack:
+            let saddle = anatomy.point(in: spriteRect, uv: anatomy.backSaddleUV, facingRight: facingRight)
+            let cx = saddle.x - dir * (iconSize * 0.14)
+            let cy = saddle.y + iconSize * 0.28
+            return CGRect(x: cx - iconSize * 0.6, y: cy - iconSize * 0.6, width: iconSize * 1.2, height: iconSize * 1.2)
+
+        case .huggedInPaws:
+            let belly = anatomy.point(in: spriteRect, uv: anatomy.hugBellyUV, facingRight: facingRight)
+            return CGRect(x: belly.x - iconSize * 0.6, y: belly.y - iconSize * 0.6, width: iconSize * 1.2, height: iconSize * 1.2)
+
+        case .inMouth:
+            let mouth = anatomy.point(in: spriteRect, uv: anatomy.mouthUV, facingRight: facingRight)
+            let cx = mouth.x + dir * (iconSize * 0.36)
+            let cy = mouth.y - iconSize * 0.34
+            let extraBottom: CGFloat = hasLabel ? 12.0 : 2.0
+            return CGRect(
+                x: cx - iconSize * 0.55,
+                y: cy - iconSize * 0.55 - extraBottom,
+                width: iconSize * 1.1,
+                height: iconSize * 1.1 + extraBottom
+            )
+        }
     }
 
-    public static func drawCarriedLoot(
+    /// Drawn BEHIND the character sprite so biped/quadruped back-carried loads tuck authentically behind the head/shoulders!
+    public static func drawCarriedLootBehindCharacter(
         in ctx: CGContext,
         spriteRect: CGRect,
-        visual: CarriedLootVisual
+        visual: CarriedLootVisual,
+        accentHex: String
     ) {
-        let iconSize = max(25.0, spriteRect.width * 0.36)
+        guard visual.gripStyle == .onBack else { return }
+        let anatomy = CharacterAnatomyAnchors.forCharacter(visual.characterID)
         let dir: CGFloat = visual.facingRight ? 1.0 : -1.0
-        let bob = CGFloat(sin(visual.bobPhase * 5.0)) * 1.8
-        let mouthCenter = CGPoint(
-            x: spriteRect.midX + dir * (spriteRect.width * 0.26),
-            y: spriteRect.minY + spriteRect.height * 0.31 + bob
+        let iconSize = max(27.0, spriteRect.width * 0.37)
+        let bounce = CGFloat(abs(sin(visual.bobPhase * .pi))) * 2.2
+        let saddlePt = anatomy.point(in: spriteRect, uv: anatomy.backSaddleUV, facingRight: visual.facingRight)
+
+        // Position icon resting on the spine/back behind the character's head/ear!
+        let center = CGPoint(
+            x: saddlePt.x - dir * (anatomy.isBiped ? iconSize * 0.22 : iconSize * 0.06),
+            y: saddlePt.y + (anatomy.isBiped ? iconSize * 0.14 : iconSize * 0.30) + bounce
         )
         let iconRect = CGRect(
-            x: mouthCenter.x - iconSize * 0.5,
-            y: mouthCenter.y - iconSize * 0.5,
+            x: center.x - iconSize * 0.5,
+            y: center.y - iconSize * 0.5,
             width: iconSize,
             height: iconSize
         )
+        let tiltDeg: CGFloat = visual.facingRight ? (anatomy.isBiped ? 22.0 : 17.0) : (anatomy.isBiped ? -22.0 : -17.0)
 
         ctx.saveGState()
-        // Slight jaunty bite tilt in the direction the pup is facing
-        let biteAnchor = CGPoint(
-            x: spriteRect.midX + dir * (spriteRect.width * 0.14),
-            y: mouthCenter.y + iconSize * 0.10
-        )
-        ctx.translateBy(x: biteAnchor.x, y: biteAnchor.y)
-        ctx.rotate(by: (visual.facingRight ? -9.5 : 9.5) * .pi / 180.0)
-        ctx.translateBy(x: -biteAnchor.x, y: -biteAnchor.y)
+        ctx.translateBy(x: saddlePt.x, y: saddlePt.y)
+        ctx.rotate(by: tiltDeg * .pi / 180.0)
+        ctx.translateBy(x: -saddlePt.x, y: -saddlePt.y)
 
-        // Subtle crisp shadow under the carried icon
-        ctx.saveGState()
-        ctx.setShadow(
-            offset: CGSize(width: 0, height: -1.5),
-            blur: 3.5,
-            color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.26)
-        )
+        // Small cel-shaded wooden/canvas pack board behind the icon so it looks strapped like cargo!
+        let ink = RGBAColor(hex: "#3B2820").cgColor
+        let padRect = iconRect.insetBy(dx: -2.0, dy: -2.0)
+        let padPath = CGPath(roundedRect: padRect, cornerWidth: 6.5, cornerHeight: 6.5, transform: nil)
+        ctx.addPath(padPath)
+        ctx.setFillColor(RGBAColor(hex: "#FEF3C7").cgColor)
+        ctx.fillPath()
+        ctx.addPath(padPath)
+        ctx.setStrokeColor(ink)
+        ctx.setLineWidth(2.0)
+        ctx.strokePath()
+
         ctx.draw(visual.iconImage, in: iconRect)
-        ctx.restoreGState()
 
-        // Authentic macOS Finder selected-desktop-icon label pill below the icon
-        if let rawLabel = visual.labelText, !rawLabel.isEmpty {
-            drawFinderDesktopLabelPill(
-                in: ctx,
-                text: rawLabel,
-                centerX: iconRect.midX,
-                topY: iconRect.minY - 1.5
-            )
+        // Diagonal tie-down cord across the cargo icon
+        ctx.setStrokeColor(RGBAColor(hex: accentHex).cgColor)
+        ctx.setLineWidth(3.0)
+        ctx.move(to: CGPoint(x: iconRect.minX + 2, y: iconRect.maxY - 3))
+        ctx.addLine(to: CGPoint(x: iconRect.maxX - 2, y: iconRect.minY + 3))
+        ctx.strokePath()
+
+        ctx.setStrokeColor(ink)
+        ctx.setLineWidth(1.4)
+        ctx.move(to: CGPoint(x: iconRect.minX + 2, y: iconRect.maxY - 3))
+        ctx.addLine(to: CGPoint(x: iconRect.maxX - 2, y: iconRect.minY + 3))
+        ctx.strokePath()
+
+        if let label = visual.labelText, !label.isEmpty {
+            drawFinderDesktopLabelPill(in: ctx, text: label, centerX: iconRect.midX, topY: iconRect.maxY + 13)
         }
-
         ctx.restoreGState()
+    }
+
+    /// Drawn IN FRONT of the character sprite:
+    /// - For `.onBack`: draws ONLY the harness shoulder/belly strap + buckle wrapping around the character's torso!
+    /// - For `.inMouth`: draws the icon gripped by its top-inner corner right inside the mouth with muzzle bite occlusion & tooth grip!
+    /// - For `.huggedInPaws`: draws the icon tucked against the chest with two cel-shaded paw tips clutching both sides!
+    public static func drawCarriedLoot(
+        in ctx: CGContext,
+        spriteRect: CGRect,
+        visual: CarriedLootVisual,
+        accentHex: String = "#34D399"
+    ) {
+        let anatomy = CharacterAnatomyAnchors.forCharacter(visual.characterID)
+        let ink = RGBAColor(hex: "#3B2820").cgColor
+        let cream = RGBAColor(hex: "#FFFBEB").cgColor
+        let strapFill = RGBAColor(hex: accentHex).cgColor
+        let dir: CGFloat = visual.facingRight ? 1.0 : -1.0
+
+        switch visual.gripStyle {
+        case .onBack:
+            // Draw the cel-shaded harness strap wrapping from the back saddle around the torso/shoulder!
+            let saddlePt = anatomy.point(in: spriteRect, uv: anatomy.backSaddleUV, facingRight: visual.facingRight)
+            let bounce = CGFloat(abs(sin(visual.bobPhase * .pi))) * 1.4
+            ctx.saveGState()
+            ctx.setLineCap(.round)
+            let strapEnd: CGPoint = anatomy.isBiped
+                ? CGPoint(x: saddlePt.x + dir * spriteRect.width * 0.17, y: saddlePt.y - spriteRect.height * 0.14 + bounce)
+                : CGPoint(x: saddlePt.x + dir * spriteRect.width * 0.05, y: saddlePt.y - spriteRect.height * 0.21 + bounce)
+            let ctrl = CGPoint(
+                x: (saddlePt.x + strapEnd.x) * 0.5 + dir * spriteRect.width * 0.06,
+                y: (saddlePt.y + strapEnd.y) * 0.5
+            )
+            // Outer ink outline of strap
+            ctx.setStrokeColor(ink)
+            ctx.setLineWidth(5.2)
+            ctx.move(to: CGPoint(x: saddlePt.x, y: saddlePt.y + bounce))
+            ctx.addQuadCurve(to: strapEnd, control: ctrl)
+            ctx.strokePath()
+            // Inner colored strap fill
+            ctx.setStrokeColor(strapFill)
+            ctx.setLineWidth(2.6)
+            ctx.move(to: CGPoint(x: saddlePt.x, y: saddlePt.y + bounce))
+            ctx.addQuadCurve(to: strapEnd, control: ctrl)
+            ctx.strokePath()
+            // Little cream buckle dot
+            let buckleRect = CGRect(x: ctrl.x - 2.6, y: ctrl.y - 2.6, width: 5.2, height: 5.2)
+            ctx.setFillColor(cream)
+            ctx.fillEllipse(in: buckleRect)
+            ctx.setStrokeColor(ink)
+            ctx.setLineWidth(1.4)
+            ctx.strokeEllipse(in: buckleRect)
+            ctx.restoreGState()
+
+        case .huggedInPaws:
+            let iconSize = max(25.0, spriteRect.width * 0.34)
+            let belly = anatomy.point(in: spriteRect, uv: anatomy.hugBellyUV, facingRight: visual.facingRight)
+            let sway = CGFloat(sin(visual.bobPhase * 3.0)) * 4.0
+            let iconRect = CGRect(
+                x: belly.x - iconSize * 0.5,
+                y: belly.y - iconSize * 0.5,
+                width: iconSize,
+                height: iconSize
+            )
+            ctx.saveGState()
+            ctx.translateBy(x: belly.x, y: belly.y)
+            ctx.rotate(by: sway * .pi / 180.0)
+            ctx.translateBy(x: -belly.x, y: -belly.y)
+
+            ctx.saveGState()
+            ctx.setShadow(offset: CGSize(width: 0, height: -1.5), blur: 3.0, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.25))
+            ctx.draw(visual.iconImage, in: iconRect)
+            ctx.restoreGState()
+
+            // Two cute cel-shaded paw mittens overlapping the left & right rims of the icon so the pup is hugging it!
+            let pawW = iconSize * 0.28
+            let pawH = iconSize * 0.22
+            let leftPaw = CGRect(x: iconRect.minX - pawW * 0.32, y: iconRect.midY - pawH * 0.3, width: pawW, height: pawH)
+            let rightPaw = CGRect(x: iconRect.maxX - pawW * 0.68, y: iconRect.midY - pawH * 0.3, width: pawW, height: pawH)
+            for pRect in [leftPaw, rightPaw] {
+                ctx.setFillColor(cream)
+                ctx.fillEllipse(in: pRect)
+                ctx.setStrokeColor(ink)
+                ctx.setLineWidth(2.0)
+                ctx.strokeEllipse(in: pRect)
+            }
+
+            if let label = visual.labelText, !label.isEmpty {
+                drawFinderDesktopLabelPill(in: ctx, text: label, centerX: iconRect.midX, topY: iconRect.minY - 2)
+            }
+            ctx.restoreGState()
+
+        case .inMouth:
+            let iconSize = max(25.0, spriteRect.width * 0.34)
+            let mouthPt = anatomy.point(in: spriteRect, uv: anatomy.mouthUV, facingRight: visual.facingRight)
+            let swingDeg = (visual.facingRight ? -21.0 : 21.0) + CGFloat(sin(visual.bobPhase * 5.2)) * 5.5
+
+            // Anchor the TOP-INNER corner of the icon right inside `mouthPt` so it dangles naturally from the jaws!
+            let iconRect = CGRect(
+                x: visual.facingRight ? (mouthPt.x - iconSize * 0.14) : (mouthPt.x - iconSize * 0.86),
+                y: mouthPt.y - iconSize * 0.84,
+                width: iconSize,
+                height: iconSize
+            )
+
+            ctx.saveGState()
+            ctx.translateBy(x: mouthPt.x, y: mouthPt.y)
+            ctx.rotate(by: swingDeg * .pi / 180.0)
+            ctx.translateBy(x: -mouthPt.x, y: -mouthPt.y)
+
+            // Clip out a small upper-muzzle bite notch at `mouthPt` so the upper lip overlaps the bitten corner!
+            ctx.saveGState()
+            let fullClip = CGMutablePath()
+            fullClip.addRect(iconRect.insetBy(dx: -40, dy: -40))
+            let muzzleNotch = CGRect(
+                x: mouthPt.x - (visual.facingRight ? iconSize * 0.24 : iconSize * 0.06),
+                y: mouthPt.y - iconSize * 0.08,
+                width: iconSize * 0.30,
+                height: iconSize * 0.26
+            )
+            fullClip.addEllipse(in: muzzleNotch)
+            ctx.addPath(fullClip)
+            ctx.clip(using: .evenOdd)
+
+            ctx.setShadow(offset: CGSize(width: 0, height: -1.5), blur: 3.0, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.24))
+            ctx.draw(visual.iconImage, in: iconRect)
+            ctx.restoreGState()
+
+            // Crisp cel-shaded upper-lip bite arc + tiny white canine fang gripping the corner of the icon!
+            ctx.setStrokeColor(ink)
+            ctx.setLineWidth(2.1)
+            ctx.setLineCap(.round)
+            ctx.move(to: CGPoint(x: mouthPt.x - dir * 3.0, y: mouthPt.y + 1.5))
+            ctx.addQuadCurve(
+                to: CGPoint(x: mouthPt.x + dir * 7.5, y: mouthPt.y - 1.5),
+                control: CGPoint(x: mouthPt.x + dir * 2.5, y: mouthPt.y - 3.0)
+            )
+            ctx.strokePath()
+
+            // Tiny triangular white fang gripping the icon!
+            let fang = CGMutablePath()
+            let fx = mouthPt.x + dir * 3.8
+            let fy = mouthPt.y - 1.2
+            fang.move(to: CGPoint(x: fx - 2.0, y: fy + 0.8))
+            fang.addLine(to: CGPoint(x: fx + 2.0, y: fy + 0.4))
+            fang.addLine(to: CGPoint(x: fx + dir * 0.4, y: fy - 3.6))
+            fang.closeSubpath()
+            ctx.addPath(fang)
+            ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fillPath()
+            ctx.addPath(fang)
+            ctx.setStrokeColor(ink)
+            ctx.setLineWidth(1.3)
+            ctx.strokePath()
+
+            if let label = visual.labelText, !label.isEmpty {
+                drawFinderDesktopLabelPill(in: ctx, text: label, centerX: iconRect.midX, topY: iconRect.minY - 1.5)
+            }
+            ctx.restoreGState()
+        }
     }
 
     public static func drawFinderDesktopLabelPill(
@@ -235,7 +479,7 @@ public enum PropellerAndMischiefRenderer {
         centerX: CGFloat,
         topY: CGFloat
     ) {
-        let trimmed = text.count > 10 ? String(text.prefix(9)) + "…" : text
+        let trimmed = text.count > 12 ? String(text.prefix(11)) + "…" : text
         let font = NSFont.systemFont(ofSize: 8.5, weight: .semibold)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
@@ -243,7 +487,7 @@ public enum PropellerAndMischiefRenderer {
         ]
         let nsStr = trimmed as NSString
         let textSize = nsStr.size(withAttributes: attrs)
-        let pillW = ceil(textSize.width) + 9.0
+        let pillW = ceil(textSize.width) + 8.0
         let pillH = max(12.0, ceil(textSize.height) + 2.0)
         let pillRect = CGRect(
             x: centerX - pillW * 0.5,
@@ -255,7 +499,6 @@ public enum PropellerAndMischiefRenderer {
         let path = CGPath(roundedRect: pillRect, cornerWidth: 4.0, cornerHeight: 4.0, transform: nil)
         ctx.saveGState()
         ctx.addPath(path)
-        // Finder desktop selection pill blue (#0A82FF)
         ctx.setFillColor(CGColor(srgbRed: 0.04, green: 0.51, blue: 1.0, alpha: 0.92))
         ctx.fillPath()
 
@@ -290,9 +533,9 @@ public enum PropellerAndMischiefRenderer {
         case .digging(_, let facingRight, _, let emergeProgress):
             guard let icon = emergingIcon, emergeProgress > 0.05 else { return }
             let dir: CGFloat = facingRight ? 1.0 : -1.0
-            let digX = spriteRect.midX + dir * spriteRect.width * 0.20
-            let iconSize = spriteRect.width * 0.30
-            let rise = min(1.0, emergeProgress) * (iconSize * 0.68)
+            let digX = spriteRect.midX + dir * spriteRect.width * 0.22
+            let iconSize = spriteRect.width * 0.32
+            let rise = min(1.0, emergeProgress) * (iconSize * 0.75)
             let rect = CGRect(
                 x: digX - iconSize * 0.5,
                 y: spriteRect.minY - iconSize * 0.35 + rise,
@@ -300,20 +543,19 @@ public enum PropellerAndMischiefRenderer {
                 height: iconSize
             )
             ctx.saveGState()
-            ctx.clip(to: CGRect(x: spriteRect.minX - 30, y: spriteRect.minY + 1, width: spriteRect.width + 60, height: spriteRect.height))
             ctx.draw(icon, in: rect)
             ctx.restoreGState()
 
         case .plucking(let tugProgress, let popBurst, let facingRight, _):
             let dir: CGFloat = facingRight ? 1.0 : -1.0
-            let anchorX = spriteRect.midX + dir * spriteRect.width * 0.24
-            let anchorY = spriteRect.minY + 4
+            let anchorX = spriteRect.midX + dir * spriteRect.width * 0.26
+            let anchorY = spriteRect.minY + 2
 
             if let icon = emergingIcon, tugProgress > 0.02 && popBurst <= 0.01 {
-                let iconSize = spriteRect.width * 0.33
-                let stretchY = 1.0 + sin(tugProgress * .pi) * 0.24
-                let stretchX = 1.0 - sin(tugProgress * .pi) * 0.12
-                let lift = tugProgress * (iconSize * 0.62)
+                let iconSize = spriteRect.width * 0.35
+                let stretchY = 1.0 + sin(tugProgress * .pi) * 0.28
+                let stretchX = 1.0 - sin(tugProgress * .pi) * 0.14
+                let lift = tugProgress * (iconSize * 0.70)
                 let rect = CGRect(
                     x: anchorX - (iconSize * stretchX) * 0.5,
                     y: anchorY - iconSize * 0.45 + lift,
@@ -321,13 +563,12 @@ public enum PropellerAndMischiefRenderer {
                     height: iconSize * stretchY
                 )
                 ctx.saveGState()
-                ctx.clip(to: CGRect(x: spriteRect.minX - 34, y: spriteRect.minY, width: spriteRect.width + 68, height: spriteRect.height + 24))
                 ctx.draw(icon, in: rect)
                 ctx.restoreGState()
             }
 
             if popBurst > 0.02 {
-                let r = spriteRect.width * (0.14 + popBurst * 0.24)
+                let r = spriteRect.width * (0.14 + popBurst * 0.26)
                 let alpha = max(0, 1.0 - popBurst)
                 ctx.saveGState()
                 ctx.setStrokeColor(RGBAColor(hex: accentHex, alpha: alpha).cgColor)
@@ -365,16 +606,15 @@ public enum PropellerAndMischiefRenderer {
 
         case .digging(let phase, let facingRight, _, _):
             let dir: CGFloat = facingRight ? 1.0 : -1.0
-            let pawX = spriteRect.midX + dir * spriteRect.width * 0.18
-            let baseY = spriteRect.minY + 2.5
+            let pawX = spriteRect.midX + dir * spriteRect.width * 0.22
+            let baseY = spriteRect.minY + 1.5
 
             ctx.saveGState()
             ctx.setLineCap(.round)
             ctx.setLineJoin(.round)
 
-            // 1. Little cel-shaded dirt mound right at the Dock border
-            let moundW = spriteRect.width * 0.34
-            let moundH = spriteRect.height * 0.11
+            let moundW = spriteRect.width * 0.36
+            let moundH = spriteRect.height * 0.12
             let moundPath = CGMutablePath()
             moundPath.move(to: CGPoint(x: pawX - moundW * 0.5, y: baseY))
             moundPath.addQuadCurve(
@@ -390,13 +630,12 @@ public enum PropellerAndMischiefRenderer {
             ctx.setLineWidth(2.0)
             ctx.strokePath()
 
-            // 2. Four animated dirt/pixel crumbs arcing backward behind the digging paws!
             let throwDir = -dir
-            for i in 0..<4 {
-                let t = CGFloat((phase * 2.6 + Double(i) * 0.25).truncatingRemainder(dividingBy: 1.0))
-                let arcX = pawX + throwDir * (6.0 + t * spriteRect.width * 0.38)
-                let arcY = baseY + 4.0 + (sin(t * .pi) * (16.0 + CGFloat(i % 2) * 8.0))
-                let r = max(2.2, (1.0 - t * 0.45) * 3.8)
+            for i in 0..<5 {
+                let t = CGFloat((phase * 2.8 + Double(i) * 0.20).truncatingRemainder(dividingBy: 1.0))
+                let arcX = pawX + throwDir * (6.0 + t * spriteRect.width * 0.42)
+                let arcY = baseY + 3.0 + (sin(t * .pi) * (17.0 + CGFloat(i % 2) * 9.0))
+                let r = max(2.2, (1.0 - t * 0.45) * 4.0)
                 let crumbRect = CGRect(x: arcX - r, y: arcY - r, width: r * 2, height: r * 2)
                 ctx.setFillColor(i % 2 == 0 ? sand : accent)
                 ctx.fillEllipse(in: crumbRect)
@@ -408,7 +647,6 @@ public enum PropellerAndMischiefRenderer {
 
         case .plucking(let tugProgress, let popBurst, let facingRight, _):
             guard popBurst <= 0.02 else { return }
-            // Cute comic effort/strain ticks above the pup's head while tugging a Dock icon
             let dir: CGFloat = facingRight ? 1.0 : -1.0
             let strainX = spriteRect.midX - dir * spriteRect.width * 0.24
             let strainY = spriteRect.maxY - spriteRect.height * 0.16

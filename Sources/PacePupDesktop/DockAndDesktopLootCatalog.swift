@@ -1,12 +1,11 @@
 import AppKit
 import CoreGraphics
 import Foundation
-import UniformTypeIdentifiers
 import PacePupPackKit
 
 public enum PupLootKind: String, Codable, Sendable, Equatable {
     case dockApp
-    case desktopItem
+    case realDesktopFile
     case dugTreasure
 }
 
@@ -16,7 +15,11 @@ public struct CarriedLootItem: Sendable, Equatable, Identifiable {
     public var title: String
     public var iconImage: CGImage
     public var showsFinderLabelPill: Bool
+    public var preferredGrip: CarryGripStyle
     public var dockReturnAnchor: CGPoint?
+    public var realDesktopFilePath: String?
+    public var realDesktopFileName: String?
+    public var pluckedDockAppPath: String?
 
     public init(
         id: UUID = UUID(),
@@ -24,14 +27,22 @@ public struct CarriedLootItem: Sendable, Equatable, Identifiable {
         title: String,
         iconImage: CGImage,
         showsFinderLabelPill: Bool,
-        dockReturnAnchor: CGPoint? = nil
+        preferredGrip: CarryGripStyle = .inMouth,
+        dockReturnAnchor: CGPoint? = nil,
+        realDesktopFilePath: String? = nil,
+        realDesktopFileName: String? = nil,
+        pluckedDockAppPath: String? = nil
     ) {
         self.id = id
         self.kind = kind
         self.title = title
         self.iconImage = iconImage
         self.showsFinderLabelPill = showsFinderLabelPill
+        self.preferredGrip = preferredGrip
         self.dockReturnAnchor = dockReturnAnchor
+        self.realDesktopFilePath = realDesktopFilePath
+        self.realDesktopFileName = realDesktopFileName
+        self.pluckedDockAppPath = pluckedDockAppPath
     }
 
     public static func == (lhs: CarriedLootItem, rhs: CarriedLootItem) -> Bool {
@@ -42,7 +53,6 @@ public struct CarriedLootItem: Sendable, Equatable, Identifiable {
 public struct DockAppTileEntry: Sendable, Equatable {
     public var title: String
     public var appPath: String?
-    /// Normalized position (`0.08...0.92`) along the user's Dock bar.
     public var normalizedSlotT: CGFloat
 
     public init(title: String, appPath: String?, normalizedSlotT: CGFloat) {
@@ -66,80 +76,92 @@ public struct ResolvedDockMischiefSlot: Sendable, Equatable {
 
 @MainActor
 public final class DockAndDesktopLootCatalog {
-    private var cachedDockEntries: [DockAppTileEntry] = []
-    private var lastDockRefreshTime: TimeInterval = -1000
     private var iconCache: [String: CGImage] = [:]
-
-    private static let playfulDesktopFiles: [(name: String, utType: UTType)] = [
-        ("무제 폴더", .folder),
-        ("스크린샷.png", .png),
-        ("최종_진짜최종.pdf", .pdf),
-        ("간식_목록.txt", .plainText),
-        ("백업_보관함.zip", .zip),
-        ("프로젝트_정리", .folder),
-        ("비밀_메모.txt", .plainText)
-    ]
 
     public init() {}
 
-    public func dockEntries() -> [DockAppTileEntry] {
-        let now = ProcessInfo.processInfo.systemUptime
-        if !cachedDockEntries.isEmpty && (now - lastDockRefreshTime) < 45.0 {
-            return cachedDockEntries
-        }
-        lastDockRefreshTime = now
-        cachedDockEntries = Self.discoverDockEntries()
-        return cachedDockEntries
-    }
-
-    public func pickRandomDockLoot<R: RandomNumberGenerator>(
-        dockReturnAnchor: CGPoint?,
+    /// Picks a REAL live Dock tile (`AXUIElement` sub-pixel frame) to walk/climb to and pluck or dig!
+    public func pickLiveDockTarget<R: RandomNumberGenerator>(
+        playfield: ResolvedScreenPlayfield,
+        panelSize: CGSize,
+        preferPluckableNonRunning: Bool,
         rng: inout R
-    ) -> (entry: DockAppTileEntry, loot: CarriedLootItem) {
-        let entries = dockEntries()
-        let chosen = entries.randomElement(using: &rng)
-            ?? DockAppTileEntry(title: "Finder", appPath: "/System/Library/CoreServices/Finder.app", normalizedSlotT: 0.12)
-        let cgIcon = iconForDockEntry(chosen)
-        let item = CarriedLootItem(
+    ) -> (tile: LiveDockTile, slot: ResolvedDockMischiefSlot, loot: CarriedLootItem)? {
+        let tiles = RealDesktopAndDockBridge.shared.queryLiveDockTiles(for: playfield)
+        guard !tiles.isEmpty else { return nil }
+
+        let candidates: [LiveDockTile]
+        if preferPluckableNonRunning {
+            let pluckable = tiles.filter {
+                !$0.isRunning && $0.title != "Finder" && $0.title != "Apps" && $0.title != "PacePup"
+            }
+            candidates = pluckable.isEmpty ? tiles.filter { $0.title != "Finder" } : pluckable
+        } else {
+            let nonFinder = tiles.filter { $0.title != "Finder" }
+            candidates = nonFinder.isEmpty ? tiles : nonFinder
+        }
+
+        guard let chosen = (candidates.isEmpty ? tiles : candidates).randomElement(using: &rng) else {
+            return nil
+        }
+
+        let slot = Self.resolveSlot(forLiveTile: chosen, playfield: playfield, panelSize: panelSize)
+        let cgIcon = iconForPathOrTitle(path: chosen.appPath, title: chosen.title)
+        let grip: CarryGripStyle = Bool.random(using: &rng) ? .onBack : .inMouth
+        let loot = CarriedLootItem(
             kind: .dockApp,
             title: chosen.title,
             iconImage: cgIcon,
             showsFinderLabelPill: false,
-            dockReturnAnchor: dockReturnAnchor
+            preferredGrip: grip,
+            dockReturnAnchor: slot.dockSeamAnchor,
+            pluckedDockAppPath: chosen.appPath
         )
-        return (chosen, item)
+        return (chosen, slot, loot)
     }
 
-    public func pickRandomDesktopItemLoot<R: RandomNumberGenerator>(
+    /// Picks a REAL file/folder currently sitting on the user's `~/Desktop` (`bla`, etc.) with its real screen coordinates!
+    /// Never invents fake dummy filenames.
+    public func pickRealDesktopFileTarget<R: RandomNumberGenerator>(
         rng: inout R
-    ) -> CarriedLootItem {
-        let spec = Self.playfulDesktopFiles.randomElement(using: &rng) ?? ("무제 폴더", .folder)
-        let key = "ut:\(spec.utType.identifier)"
-        let cg: CGImage
-        if let cached = iconCache[key] {
-            cg = cached
-        } else {
-            let nsImg = NSWorkspace.shared.icon(for: spec.utType)
-            let rendered = Self.rasterizeNSImage(nsImg, dimension: 64) ?? Self.drawTreasureIcon(kind: 0)
-            iconCache[key] = rendered
-            cg = rendered
+    ) -> (desktopItem: RealDesktopIconItem, loot: CarriedLootItem)? {
+        let realItems = RealDesktopAndDockBridge.shared.availableRealDesktopItems()
+        guard let chosen = realItems.randomElement(using: &rng) else {
+            return nil
         }
-        return CarriedLootItem(
-            kind: .desktopItem,
-            title: spec.name,
-            iconImage: cg,
+        let cgIcon = iconForPathOrTitle(path: chosen.fullPath, title: chosen.name)
+        let grip: CarryGripStyle = Bool.random(using: &rng) ? .onBack : .inMouth
+        let loot = CarriedLootItem(
+            kind: .realDesktopFile,
+            title: chosen.name,
+            iconImage: cgIcon,
             showsFinderLabelPill: true,
-            dockReturnAnchor: nil
+            preferredGrip: grip,
+            dockReturnAnchor: chosen.appKitPosition,
+            realDesktopFilePath: chosen.fullPath,
+            realDesktopFileName: chosen.name
         )
+        return (chosen, loot)
     }
 
     public func pickDugUpDockPrize<R: RandomNumberGenerator>(
+        playfield: ResolvedScreenPlayfield,
+        panelSize: CGSize,
         dockReturnAnchor: CGPoint?,
         rng: inout R
     ) -> CarriedLootItem {
-        // 60% chance digging at the Dock pops out an actual Dock app icon, 40% a cute cel-shaded treasure!
-        if Double.random(in: 0...1, using: &rng) < 0.60 {
-            return pickRandomDockLoot(dockReturnAnchor: dockReturnAnchor, rng: &rng).loot
+        if Double.random(in: 0...1, using: &rng) < 0.65,
+           let dockHit = pickLiveDockTarget(
+            playfield: playfield,
+            panelSize: panelSize,
+            preferPluckableNonRunning: false,
+            rng: &rng
+           ) {
+            var item = dockHit.loot
+            if let anchor = dockReturnAnchor {
+                item.dockReturnAnchor = anchor
+            }
+            return item
         }
         let kindIdx = Int.random(in: 0...2, using: &rng)
         let titles = ["황금 뼈다귀", "레트로 디스켓", "반짝 별조각"]
@@ -157,24 +179,24 @@ public final class DockAndDesktopLootCatalog {
             title: titles[kindIdx],
             iconImage: cg,
             showsFinderLabelPill: false,
+            preferredGrip: kindIdx == 0 ? .inMouth : .onBack,
             dockReturnAnchor: dockReturnAnchor
         )
     }
 
-    public func iconForDockEntry(_ entry: DockAppTileEntry) -> CGImage {
-        let key = "dock:\(entry.appPath ?? entry.title)"
+    public func iconForPathOrTitle(path: String?, title: String) -> CGImage {
+        let key = "icon:\(path ?? title)"
         if let cached = iconCache[key] {
             return cached
         }
         var rendered: CGImage?
-        if let path = entry.appPath, FileManager.default.fileExists(atPath: path) {
-            let nsIcon = NSWorkspace.shared.icon(forFile: path)
+        if let p = path, FileManager.default.fileExists(atPath: p) {
+            let nsIcon = NSWorkspace.shared.icon(forFile: p)
             rendered = Self.rasterizeNSImage(nsIcon, dimension: 64)
         }
         if rendered == nil {
-            if let running = NSWorkspace.shared.runningApplications.first(where: {
-                $0.localizedName == entry.title
-            }), let nsIcon = running.icon {
+            if let running = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == title }),
+               let nsIcon = running.icon {
                 rendered = Self.rasterizeNSImage(nsIcon, dimension: 64)
             }
         }
@@ -183,7 +205,47 @@ public final class DockAndDesktopLootCatalog {
         return finalImg
     }
 
-    /// Resolves where a pup should walk/climb to interact with a given normalized Dock slot (`0...1`).
+    public static func resolveSlot(
+        forLiveTile tile: LiveDockTile,
+        playfield: ResolvedScreenPlayfield,
+        panelSize: CGSize
+    ) -> ResolvedDockMischiefSlot {
+        let walkable = playfield.walkableFrame
+        let floorY = walkable.minY - PupCanvasView.bottomPadding
+        let minX = walkable.minX - PupCanvasView.horizontalPadding * 0.5
+        let maxX = max(minX, walkable.maxX - panelSize.width + PupCanvasView.horizontalPadding * 0.5)
+        let maxY = max(floorY + 40, walkable.maxY - panelSize.height + 8)
+        let edge = playfield.dockPlacement == .hiddenOrNone ? .bottom : playfield.dockPlacement
+
+        switch edge {
+        case .bottom, .hiddenOrNone:
+            let anchorX = tile.appKitFrame.midX
+            let pupX = min(max(minX, anchorX - panelSize.width * 0.5), maxX)
+            return ResolvedDockMischiefSlot(
+                pupOrigin: CGPoint(x: pupX, y: floorY),
+                dockSeamAnchor: CGPoint(x: anchorX, y: max(tile.appKitFrame.midY, walkable.minY - 12)),
+                dockEdge: .bottom
+            )
+        case .left:
+            let anchorY = tile.appKitFrame.midY
+            let pupY = min(max(floorY + 12, anchorY - panelSize.height * 0.36), maxY)
+            return ResolvedDockMischiefSlot(
+                pupOrigin: CGPoint(x: minX, y: pupY),
+                dockSeamAnchor: CGPoint(x: tile.appKitFrame.midX, y: anchorY),
+                dockEdge: .left
+            )
+        case .right:
+            let anchorY = tile.appKitFrame.midY
+            let pupY = min(max(floorY + 12, anchorY - panelSize.height * 0.36), maxY)
+            return ResolvedDockMischiefSlot(
+                pupOrigin: CGPoint(x: maxX, y: pupY),
+                dockSeamAnchor: CGPoint(x: tile.appKitFrame.midX, y: anchorY),
+                dockEdge: .right
+            )
+        }
+    }
+
+    /// Pure testable slot resolver for normalized (`0...1`) Dock coordinates.
     public static func resolveDockSlotTarget(
         playfield: ResolvedScreenPlayfield,
         liveDockRects: [CGRect],
@@ -214,10 +276,9 @@ public final class DockAndDesktopLootCatalog {
             }
             let anchorX = barMinX + (barMaxX - barMinX) * t
             let pupX = min(max(minX, anchorX - panelSize.width * 0.5), maxX)
-            let seamY = walkable.minY
             return ResolvedDockMischiefSlot(
                 pupOrigin: CGPoint(x: pupX, y: floorY),
-                dockSeamAnchor: CGPoint(x: anchorX, y: seamY),
+                dockSeamAnchor: CGPoint(x: anchorX, y: walkable.minY),
                 dockEdge: .bottom
             )
 
@@ -232,7 +293,6 @@ public final class DockAndDesktopLootCatalog {
                 barMinY = walkable.midY - estH * 0.5
                 barMaxY = walkable.midY + estH * 0.5
             }
-            // Dock order top-to-bottom maps t=0 near top, t=1 near bottom
             let anchorY = barMaxY - (barMaxY - barMinY) * t
             let pupY = min(max(floorY + 24, anchorY - panelSize.height * 0.35), maxY)
             return ResolvedDockMischiefSlot(
@@ -262,69 +322,6 @@ public final class DockAndDesktopLootCatalog {
         }
     }
 
-    // MARK: - Dock Discovery & Icon Rasterization
-
-    private static func discoverDockEntries() -> [DockAppTileEntry] {
-        var rawItems: [(title: String, path: String?)] = [
-            ("Finder", "/System/Library/CoreServices/Finder.app")
-        ]
-
-        if let dockDefaults = UserDefaults(suiteName: "com.apple.dock"),
-           let persistentApps = dockDefaults.array(forKey: "persistent-apps") as? [[String: Any]] {
-            for appEntry in persistentApps {
-                guard let tileData = appEntry["tile-data"] as? [String: Any] else { continue }
-                let label = (tileData["file-label"] as? String)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                var resolvedPath: String?
-                if let fileData = tileData["file-data"] as? [String: Any],
-                   let urlStr = fileData["_CFURLString"] as? String {
-                    if let url = URL(string: urlStr), url.isFileURL {
-                        resolvedPath = url.path
-                    } else if urlStr.hasPrefix("/") {
-                        resolvedPath = urlStr
-                    }
-                }
-                let title = !label.isEmpty
-                    ? label
-                    : (resolvedPath.map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent } ?? "")
-                if !title.isEmpty {
-                    rawItems.append((title, resolvedPath))
-                }
-            }
-        }
-
-        // Supplement with currently open regular apps if Dock plist had few items
-        if rawItems.count < 4 {
-            for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
-                guard let name = app.localizedName, !name.isEmpty else { continue }
-                if !rawItems.contains(where: { $0.title == name }) {
-                    rawItems.append((name, app.bundleURL?.path))
-                }
-            }
-        }
-
-        // Guaranteed system fallbacks
-        let fallbacks = [
-            ("Safari", "/Applications/Safari.app"),
-            ("메모", "/System/Applications/Notes.app"),
-            ("터미널", "/System/Applications/Utilities/Terminal.app"),
-            ("계산기", "/System/Applications/Calculator.app"),
-            ("음악", "/System/Applications/Music.app")
-        ]
-        if rawItems.count < 3 {
-            for fb in fallbacks where !rawItems.contains(where: { $0.path == fb.1 }) {
-                rawItems.append(fb)
-            }
-        }
-
-        let total = max(1, rawItems.count)
-        return rawItems.enumerated().map { idx, item in
-            // Leave room on the trailing end for Trash / Downloads stacks
-            let t = (CGFloat(idx) + 0.5) / CGFloat(total + 1)
-            return DockAppTileEntry(title: item.title, appPath: item.path, normalizedSlotT: t)
-        }
-    }
-
     private static func rasterizeNSImage(_ image: NSImage, dimension: Int) -> CGImage? {
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
               let ctx = CGContext(
@@ -351,7 +348,6 @@ public final class DockAndDesktopLootCatalog {
         return ctx.makeImage()
     }
 
-    /// Cel-shaded `#3B2820` outlined treasure icons unearthed when digging the Dock.
     private static func drawTreasureIcon(kind: Int) -> CGImage {
         let dim = 64
         let space = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -370,7 +366,6 @@ public final class DockAndDesktopLootCatalog {
 
         switch kind {
         case 0:
-            // Golden Bone
             let gold = RGBAColor(hex: "#FDE68A").cgColor
             ctx.saveGState()
             ctx.translateBy(x: 32, y: 32)
@@ -394,7 +389,6 @@ public final class DockAndDesktopLootCatalog {
             ctx.restoreGState()
 
         case 1:
-            // Retro Floppy Diskette
             let bodyRect = CGRect(x: 11, y: 10, width: 42, height: 44)
             let path = CGPath(roundedRect: bodyRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
             ctx.addPath(path)
@@ -410,14 +404,11 @@ public final class DockAndDesktopLootCatalog {
             ctx.strokePath()
 
         default:
-            // Shiny 5-point Star
             let path = CGMutablePath()
-            let cx: CGFloat = 32
-            let cy: CGFloat = 32
             for i in 0..<10 {
                 let r: CGFloat = (i % 2 == 0) ? 23.0 : 11.0
                 let angle = CGFloat(i) * (.pi / 5.0) + (.pi / 2.0)
-                let pt = CGPoint(x: cx + cos(angle) * r, y: cy + sin(angle) * r)
+                let pt = CGPoint(x: 32 + cos(angle) * r, y: 32 + sin(angle) * r)
                 if i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
             }
             path.closeSubpath()

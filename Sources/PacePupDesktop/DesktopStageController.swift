@@ -56,6 +56,8 @@ final class LivePupInstance {
     var carriedLootRemaining: Double = 0
     var pendingDockLoot: CarriedLootItem?
     var pendingDockSeamAnchor: CGPoint?
+    var pendingLiveDockTile: LiveDockTile?
+    var pendingRealDesktopItem: RealDesktopIconItem?
 
     init(
         instanceID: String,
@@ -436,113 +438,124 @@ public final class DesktopStageController {
 
     // MARK: - Playful Antics Manual & Autonomous Triggers
 
-    /// Launches one pup (or a random active pup) on an aerial propeller flight, optionally swooping up a Desktop icon!
+    /// Launches one pup (or a random active pup) on an aerial propeller flight, flying directly to a real `~/Desktop` icon if available!
     public func triggerPropellerFlight(instanceID: String? = nil, snatchDesktopIcon: Bool = true) {
         guard let inst = pickTargetInstance(preferredID: instanceID) else { return }
-        let pf = DockAndScreenLayout.playfield(containing: inst.position, from: cachedPlayfields.isEmpty ? DockAndScreenLayout.allResolvedPlayfields() : cachedPlayfields)
+        let pf = DockAndScreenLayout.playfield(
+            containing: inst.position,
+            from: cachedPlayfields.isEmpty ? DockAndScreenLayout.allResolvedPlayfields() : cachedPlayfields
+        )
         let walkable = pf.walkableFrame
         let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
-        let minX = walkable.minX + 20
-        let maxX = max(minX + 10, walkable.maxX - panelSize.width - 20)
-        let minY = walkable.minY + 120
-        let maxY = max(minY + 20, walkable.maxY - panelSize.height - 24)
+        let minX = walkable.minX + 16
+        let maxX = max(minX + 10, walkable.maxX - panelSize.width - 16)
+        let minY = walkable.minY + 90
+        let maxY = max(minY + 20, walkable.maxY - panelSize.height - 16)
+
+        var goalX = CGFloat.random(in: minX...maxX)
+        var goalY = CGFloat.random(in: minY...maxY)
+        var willSnatch = false
+
+        if snatchDesktopIcon && inst.carriedLoot == nil {
+            if let realTarget = lootCatalog.pickRealDesktopFileTarget(rng: &rng) {
+                inst.pendingRealDesktopItem = realTarget.desktopItem
+                inst.pendingDockLoot = realTarget.loot
+                goalX = min(max(minX, realTarget.desktopItem.appKitPosition.x - panelSize.width * 0.5), maxX)
+                goalY = min(max(walkable.minY + 12, realTarget.desktopItem.appKitPosition.y - panelSize.height * 0.38), maxY)
+                willSnatch = true
+            } else if !lootStage.stashedEntries.isEmpty, let stashed = lootStage.stashedEntries.first {
+                goalX = min(max(minX, stashed.position.x - 24), maxX)
+                goalY = min(max(walkable.minY + 12, stashed.position.y), maxY)
+                willSnatch = true
+            }
+        }
 
         inst.perchedWindowID = nil
         inst.velocity = .zero
         inst.routine = .propellerFlight(
             elapsed: 0,
-            totalDuration: Double.random(in: 5.5...8.0),
-            targetX: CGFloat.random(in: minX...maxX),
-            targetY: CGFloat.random(in: minY...maxY),
-            snatchesDesktopIcon: snatchDesktopIcon && inst.carriedLoot == nil,
+            totalDuration: Double.random(in: 5.8...8.4),
+            targetX: goalX,
+            targetY: goalY,
+            snatchesDesktopIcon: willSnatch,
             didSnatch: false
         )
         inst.anticsCooldown = 14.0
     }
 
-    /// Sends one pup (or a random active pup) to a real Dock icon slot to dig or pluck an app icon!
+    /// Walks/climbs one pup (never teleports!) directly to a live `AXUIElement` Dock icon coordinate to dig or pluck it!
     public func triggerDockMischief(instanceID: String? = nil, preferPluck: Bool? = nil) {
         guard let inst = pickTargetInstance(preferredID: instanceID) else { return }
         if cachedPlayfields.isEmpty {
             cachedPlayfields = DockAndScreenLayout.allResolvedPlayfields()
         }
-        if cachedDockRects.isEmpty {
-            cachedDockRects = DockAndScreenLayout.liveDockRectsInAppKit()
-        }
         let pf = DockAndScreenLayout.playfield(containing: inst.position, from: cachedPlayfields)
         let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
+        let doPluck = preferPluck ?? Bool.random()
 
-        let (entry, dockLoot) = lootCatalog.pickRandomDockLoot(dockReturnAnchor: nil, rng: &rng)
-        let slot = DockAndDesktopLootCatalog.resolveDockSlotTarget(
+        guard let liveTarget = lootCatalog.pickLiveDockTarget(
             playfield: pf,
-            liveDockRects: cachedDockRects,
-            normalizedSlotT: entry.normalizedSlotT,
-            panelSize: panelSize
-        )
+            panelSize: panelSize,
+            preferPluckableNonRunning: doPluck,
+            rng: &rng
+        ) else {
+            return
+        }
 
-        var anchoredLoot = dockLoot
-        anchoredLoot.dockReturnAnchor = slot.dockSeamAnchor
-
-        // Drop any currently held item onto the desktop first
         if let existing = inst.carriedLoot {
             stashPupCarriedLoot(inst, item: existing)
         }
 
         inst.perchedWindowID = nil
         inst.velocity = .zero
-        inst.position = slot.pupOrigin
-        inst.pendingDockSeamAnchor = slot.dockSeamAnchor
+        inst.pendingLiveDockTile = liveTarget.tile
+        inst.pendingDockSeamAnchor = liveTarget.slot.dockSeamAnchor
+        inst.pendingDockLoot = doPluck
+            ? liveTarget.loot
+            : lootCatalog.pickDugUpDockPrize(
+                playfield: pf,
+                panelSize: panelSize,
+                dockReturnAnchor: liveTarget.slot.dockSeamAnchor,
+                rng: &rng
+            )
 
-        let doPluck = preferPluck ?? Bool.random()
-        if doPluck {
-            inst.pendingDockLoot = anchoredLoot
-            inst.routine = .pluckDockIcon(elapsed: 0, totalDuration: 1.55, dockEdge: slot.dockEdge)
-        } else {
-            inst.pendingDockLoot = lootCatalog.pickDugUpDockPrize(dockReturnAnchor: slot.dockSeamAnchor, rng: &rng)
-            inst.routine = .digDock(elapsed: 0, totalDuration: 3.1, dockEdge: slot.dockEdge)
-        }
-        inst.anticsCooldown = 14.0
-        inst.panel.setFrameOrigin(inst.position)
+        // Physically run/climb to the exact Dock tile coordinate first!
+        inst.routine = .approachDockSlot(
+            targetX: liveTarget.slot.pupOrigin.x,
+            targetY: liveTarget.slot.pupOrigin.y,
+            dockEdge: liveTarget.slot.dockEdge,
+            preferPluck: doPluck
+        )
+        inst.anticsCooldown = 15.0
     }
 
-    /// Gives a pup a Finder-style Desktop icon in its mouth so it trots around (or flies) carrying it.
+    /// Sends a pup to fly up to a real `~/Desktop` file (`bla`, etc.), pick it up off the wallpaper, and haul it away!
     public func triggerCarryDesktopIcon(instanceID: String? = nil) {
         guard let inst = pickTargetInstance(preferredID: instanceID) else { return }
         if let existing = inst.carriedLoot {
             stashPupCarriedLoot(inst, item: existing)
         }
-        inst.carriedLoot = lootCatalog.pickRandomDesktopItemLoot(rng: &rng)
-        inst.carriedLootRemaining = Double.random(in: 12.0...18.0)
-        inst.triggerSquish(duration: 0.28, amplitude: 0.17)
-
-        let pf = DockAndScreenLayout.playfield(containing: inst.position, from: cachedPlayfields.isEmpty ? DockAndScreenLayout.allResolvedPlayfields() : cachedPlayfields)
-        let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
-        let floorMinX = pf.walkableFrame.minX - PupCanvasView.horizontalPadding * 0.5
-        let floorMaxX = max(floorMinX + 10, pf.walkableFrame.maxX - panelSize.width + PupCanvasView.horizontalPadding * 0.5)
-        let targetX = PupBehaviorPlanner.pickNearbyDestination(
-            from: inst.position.x,
-            minX: floorMinX,
-            maxX: floorMaxX,
-            minDist: 120,
-            maxDist: 320,
-            rng: &rng
-        )
-        inst.routine = .targetStroll(targetX: targetX, speedScale: 1.15, midHopAtDistance: 90)
+        // Fly directly to the real Desktop icon (`bla`) to grab it physically from its actual wallpaper spot!
+        if lootCatalog.pickRealDesktopFileTarget(rng: &rng) != nil {
+            triggerPropellerFlight(instanceID: inst.instanceID, snatchDesktopIcon: true)
+            return
+        }
+        // If `~/Desktop` currently has zero visible files, go pluck a real Dock icon onto its back instead!
+        triggerDockMischief(instanceID: inst.instanceID, preferPluck: true)
     }
 
-    /// Returns all carried and stashed icons back to the Dock / clears them immediately.
+    /// Restores all moved/hidden real Desktop files, Finder arrangement, and plucked Dock tiles immediately.
     public func returnAllCarriedAndStashedLoot() {
         for instID in orderedInstanceIDs {
-            guard let inst = instances[instID], let carried = inst.carriedLoot else { continue }
+            guard let inst = instances[instID] else { continue }
             inst.carriedLoot = nil
             inst.carriedLootRemaining = 0
-            lootStage.stashLootOnDesktop(
-                carried,
-                at: CGPoint(x: inst.position.x + 18, y: inst.position.y + 8),
-                spaceConfig: spaceConfiguration
-            )
+            inst.pendingDockLoot = nil
+            inst.pendingLiveDockTile = nil
+            inst.pendingRealDesktopItem = nil
         }
-        lootStage.returnAllLootImmediately()
+        lootStage.clearAll()
+        RealDesktopAndDockBridge.shared.restoreAllRealMischief(relaunchDockIfNeeded: true)
     }
 
     private func pickTargetInstance(preferredID: String?) -> LivePupInstance? {
@@ -558,12 +571,39 @@ public final class DesktopStageController {
     private func stashPupCarriedLoot(_ inst: LivePupInstance, item: CarriedLootItem) {
         inst.carriedLoot = nil
         inst.carriedLootRemaining = 0
+        let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
         let dir: CGFloat = inst.facingRight ? 1.0 : -1.0
-        let dropPt = CGPoint(
-            x: inst.position.x + 20 + dir * 24,
-            y: max(inst.position.y + 2, 16)
+        let dropCenterPt = CGPoint(
+            x: inst.position.x + panelSize.width * 0.5 + dir * 26,
+            y: max(inst.position.y + 42, 72)
         )
-        lootStage.stashLootOnDesktop(item, at: dropPt, spaceConfig: spaceConfiguration)
+
+        // 1. Real `~/Desktop` file (`bla`): unhide and physically move the real Finder icon to `dropCenterPt`!
+        if item.kind == .realDesktopFile,
+           let fullPath = item.realDesktopFilePath,
+           let itemName = item.realDesktopFileName {
+            RealDesktopAndDockBridge.shared.dropRealDesktopFile(
+                fullPath: fullPath,
+                itemName: itemName,
+                atAppKitPoint: dropCenterPt
+            )
+            return
+        }
+
+        // 2. Plucked real Dock app: place a real clickable symlink on `~/Desktop` at `dropCenterPt` + stashed visual badge!
+        if item.kind == .dockApp, let appPath = item.pluckedDockAppPath {
+            RealDesktopAndDockBridge.shared.dropPluckedDockAppOnRealDesktop(
+                appPath: appPath,
+                title: item.title,
+                atAppKitPoint: dropCenterPt
+            )
+        }
+
+        lootStage.stashLootOnDesktop(
+            item,
+            at: CGPoint(x: dropCenterPt.x - 41, y: max(16, inst.position.y + 4)),
+            spaceConfig: spaceConfiguration
+        )
     }
 
     // MARK: - 30 Hz Simulation Loop
@@ -1072,16 +1112,30 @@ public final class DesktopStageController {
         inst.currentAnimation = .dangle
         inst.frameCursor += dt * 4.6
 
-        // Mid-flight Desktop Icon Snatch!
-        if snatchesIcon && !didSnatch && nextElapsed >= clampedTotal * 0.36 {
+        // Mid-flight REAL Desktop Icon Snatch (only when physically arriving at `bla`'s real wallpaper coordinates!)
+        if snatchesIcon && !didSnatch && dist <= 26.0 {
             didSnatch = true
             if inst.carriedLoot == nil {
-                let probe = CGPoint(x: inst.position.x + panelSize.width * 0.5, y: inst.position.y + panelSize.height * 0.4)
-                let snatched = lootStage.claimNearestStashedLoot(near: probe, maxDistance: 160)
-                    ?? lootCatalog.pickRandomDesktopItemLoot(rng: &rng)
-                inst.carriedLoot = snatched
-                inst.carriedLootRemaining = Double.random(in: 12.0...19.0)
-                inst.triggerSquish(duration: 0.28, amplitude: 0.18)
+                if let realFile = inst.pendingRealDesktopItem,
+                   let preparedLoot = inst.pendingDockLoot,
+                   RealDesktopAndDockBridge.shared.pickUpRealDesktopFile(realFile) {
+                    inst.carriedLoot = preparedLoot
+                    inst.carriedLootRemaining = Double.random(in: 9.0...14.0)
+                    inst.pendingRealDesktopItem = nil
+                    inst.pendingDockLoot = nil
+                    inst.triggerSquish(duration: 0.30, amplitude: 0.20)
+                } else {
+                    let probe = CGPoint(x: inst.position.x + panelSize.width * 0.5, y: inst.position.y + panelSize.height * 0.4)
+                    if let claimed = lootStage.claimNearestStashedLoot(near: probe, maxDistance: 120) {
+                        inst.carriedLoot = claimed
+                        inst.carriedLootRemaining = Double.random(in: 9.0...14.0)
+                        inst.triggerSquish(duration: 0.28, amplitude: 0.18)
+                    }
+                }
+                // After grabbing the icon, pick a new destination across the desktop to haul it to!
+                targetX = CGFloat.random(in: (screenMinX + 24)...max(screenMinX + 30, screenMaxX - 24))
+                let minAlt = min(screenMaxY - 20, mainFloorY + 85)
+                targetY = CGFloat.random(in: minAlt...max(minAlt + 10, screenMaxY - 24))
             }
         }
 
@@ -1142,7 +1196,7 @@ public final class DesktopStageController {
         return minimum == .greatestFiniteMagnitude ? 0 : minimum
     }
 
-    // MARK: - Wall Climb / Peek / Ceiling Walk / Slide
+    // MARK: - True ±90° Wall Walking, Wall Sitting, Side-Dock Approach & Nose-Down Descent
 
     private func stepWallAndCeilingRoutinesIfNeeded(
         _ inst: LivePupInstance,
@@ -1153,43 +1207,114 @@ public final class DesktopStageController {
         screenMaxY: CGFloat,
         transform: inout PupPoseTransform
     ) -> Bool {
+        let (_, spritePts) = panelDimensions(for: spaceConfiguration.pupScale)
+        let walkableMinX = screenMinX + PupCanvasView.horizontalPadding * 0.5
+        let walkableMaxX = screenMaxX + spritePts + PupCanvasView.horizontalPadding * 1.5
+        let flushLeftWallX = walkableMinX - (PupCanvasView.horizontalPadding + spritePts * 0.062)
+        let flushRightWallX = walkableMaxX - (PupCanvasView.horizontalPadding + spritePts * 0.938)
+
         switch inst.routine {
+        case .approachDockSlot(let targetX, let targetY, let dockEdge, let preferPluck):
+            if dockEdge == .bottom || dockEdge == .hiddenOrNone {
+                let goalX = min(max(screenMinX, targetX), screenMaxX)
+                let dx = goalX - inst.position.x
+                inst.position.y = floorY
+                if abs(dx) <= 4.0 {
+                    inst.position.x = goalX
+                    inst.triggerSquish(duration: 0.22, amplitude: 0.14)
+                    inst.routine = preferPluck
+                        ? .pluckDockIcon(elapsed: 0, totalDuration: 1.65, dockEdge: .bottom)
+                        : .digDock(elapsed: 0, totalDuration: 3.1, dockEdge: .bottom)
+                } else {
+                    inst.facingRight = dx > 0
+                    let step = min(abs(dx), 125.0 * CGFloat(dt))
+                    inst.position.x += (dx > 0 ? step : -step)
+                    inst.currentAnimation = .run
+                    inst.frameCursor += dt * 9.6
+                    transform.hopOffsetY = abs(sin(CGFloat(inst.frameCursor) * .pi)) * 3.0
+                }
+                return true
+            } else {
+                // Left or Right vertical Dock: run to the wall first, then walk ±90° vertically to `targetY`!
+                let side = (dockEdge == .left) ? -1 : 1
+                let wallEdgeFloorX = (side < 0) ? screenMinX : screenMaxX
+                let dx = wallEdgeFloorX - inst.position.x
+                if abs(inst.position.y - floorY) < 4.0 && abs(dx) > 6.0 {
+                    inst.facingRight = dx > 0
+                    let step = min(abs(dx), 125.0 * CGFloat(dt))
+                    inst.position.x += (dx > 0 ? step : -step)
+                    inst.currentAnimation = .run
+                    inst.frameCursor += dt * 9.6
+                    return true
+                }
+                inst.position.x = (side < 0) ? flushLeftWallX : flushRightWallX
+                let clampedY = min(max(floorY + 16, targetY), screenMaxY - 12)
+                let dy = clampedY - inst.position.y
+                transform.pivotsFromCenter = true
+                transform.rotationDegrees = (side < 0) ? -90.0 : 90.0
+                if abs(dy) <= 4.0 {
+                    inst.position.y = clampedY
+                    inst.routine = preferPluck
+                        ? .pluckDockIcon(elapsed: 0, totalDuration: 1.65, dockEdge: dockEdge)
+                        : .digDock(elapsed: 0, totalDuration: 3.1, dockEdge: dockEdge)
+                } else {
+                    // Point nose UP when climbing up, nose DOWN when walking down!
+                    inst.facingRight = (dy >= 0) ? (side > 0) : (side < 0)
+                    let stepY = min(abs(dy), 72.0 * CGFloat(dt))
+                    inst.position.y += (dy >= 0 ? stepY : -stepY)
+                    inst.currentAnimation = .walk
+                    inst.frameCursor += dt * 7.2
+                }
+                return true
+            }
+
         case .wallClimb(let side, let targetY):
-            let wallX = (side < 0) ? screenMinX : screenMaxX
-            inst.position.x = wallX
+            inst.position.x = (side < 0) ? flushLeftWallX : flushRightWallX
+            // Rotated ±90° around center so all 4 paws touch the wall and snout points UP (+Y)!
             inst.facingRight = (side > 0)
-            inst.position.y += 58.0 * CGFloat(dt)
+            inst.position.y += 62.0 * CGFloat(dt)
             inst.currentAnimation = .walk
-            inst.frameCursor += dt * 6.8
-            transform.rotationDegrees = (side < 0) ? 15.0 : -15.0
-            let clampedTarget = min(screenMaxY, targetY)
+            inst.frameCursor += dt * 7.2
+            transform.pivotsFromCenter = true
+            transform.rotationDegrees = (side < 0) ? -90.0 : 90.0
+
+            let clampedTarget = min(screenMaxY - 10, targetY)
             if inst.position.y >= clampedTarget {
                 inst.position.y = clampedTarget
-                if clampedTarget >= screenMaxY - 12 && Double.random(in: 0...1) < 0.65 {
-                    let inwardDir: CGFloat = (side < 0) ? 1.0 : -1.0
-                    inst.routine = .ceilingWalk(direction: inwardDir, remaining: Double.random(in: 3.5...6.8))
-                } else {
-                    inst.routine = .wallPeek(side: side, remaining: Double.random(in: 2.0...4.2))
-                }
+                inst.routine = .wallPeek(side: side, remaining: Double.random(in: 1.6...3.4))
             }
             return true
 
         case .wallPeek(let side, let remaining):
             let nextRem = remaining - dt
-            inst.position.x = (side < 0) ? screenMinX : screenMaxX
-            inst.facingRight = (side < 0)
-            inst.currentAnimation = .dangle
-            inst.frameCursor += dt * 2.4
-            transform.rotationDegrees = (side < 0) ? -11.0 : 11.0
+            inst.position.x = (side < 0) ? flushLeftWallX : flushRightWallX
+            inst.facingRight = (side > 0)
+            inst.currentAnimation = .sit
+            inst.frameCursor += dt * 1.8
+            transform.pivotsFromCenter = true
+            transform.rotationDegrees = (side < 0) ? -90.0 : 90.0
+
             if nextRem <= 0 {
-                // Either pop open parachute from high up on the wall or slide down!
-                if (inst.position.y - floorY) > 170 && Double.random(in: 0...1) < 0.55 {
-                    inst.position.x += (side < 0) ? 24 : -24
-                    inst.routine = .parachuteDrop(
-                        releaseDelay: 0,
-                        deployProgress: 0.35,
-                        swaySeed: Double.random(in: 0...(2 * .pi))
-                    )
+                // Push off inward from high up on the wall into parachute/propeller, or turn nose-down and walk down!
+                if (inst.position.y - floorY) > 165 && Double.random(in: 0...1) < 0.58 {
+                    inst.position.x = (side < 0) ? (screenMinX + 22) : (screenMaxX - 22)
+                    if spaceConfiguration.playfulAnticsEnabled && inst.anticsCooldown <= 0 && Double.random(in: 0...1) < 0.45 {
+                        let midX = (screenMinX + screenMaxX) * 0.5
+                        inst.routine = .propellerFlight(
+                            elapsed: 0.45,
+                            totalDuration: Double.random(in: 4.8...7.2),
+                            targetX: midX,
+                            targetY: max(floorY + 95, inst.position.y - 40),
+                            snatchesDesktopIcon: false,
+                            didSnatch: false
+                        )
+                    } else {
+                        inst.routine = .parachuteDrop(
+                            releaseDelay: 0,
+                            deployProgress: 0.35,
+                            swaySeed: Double.random(in: 0...(2 * .pi))
+                        )
+                    }
                 } else {
                     inst.routine = .wallSlide(side: side)
                 }
@@ -1198,49 +1323,23 @@ public final class DesktopStageController {
             }
             return true
 
-        case .ceilingWalk(let dir, let remaining):
-            let nextRem = remaining - dt
-            inst.position.y = screenMaxY
-            inst.facingRight = dir > 0
-            inst.position.x += dir * 42.0 * CGFloat(dt)
-            inst.currentAnimation = .dangle
-            inst.frameCursor += dt * 5.2
-            transform.rotationDegrees = CGFloat(sin(inst.frameCursor * 1.4)) * 7.0
-            transform.pivotsFromTop = true
-
-            var nextDir = dir
-            if inst.position.x <= screenMinX + 10 {
-                inst.position.x = screenMinX + 10
-                nextDir = 1.0
-            } else if inst.position.x >= screenMaxX - 10 {
-                inst.position.x = screenMaxX - 10
-                nextDir = -1.0
-            }
-
-            if nextRem <= 0 {
-                // Let go of ceiling and open parachute!
-                inst.position.y -= 8
-                inst.routine = .parachuteDrop(
-                    releaseDelay: 0,
-                    deployProgress: 0.35,
-                    swaySeed: Double.random(in: 0...(2 * .pi))
-                )
-            } else {
-                inst.routine = .ceilingWalk(direction: nextDir, remaining: nextRem)
-            }
-            return true
-
         case .wallSlide(let side):
-            inst.position.x = (side < 0) ? screenMinX : screenMaxX
+            inst.position.x = (side < 0) ? flushLeftWallX : flushRightWallX
+            // Flip snout direction while keeping ±90° wall rotation so nose points DOWN (-Y) and paws stay on wall!
             inst.facingRight = (side < 0)
-            inst.position.y -= 135.0 * CGFloat(dt)
-            inst.currentAnimation = .dangle
-            inst.frameCursor += dt * 3.2
-            transform.scaleX *= 0.95
-            transform.scaleY *= 1.05
+            inst.position.y -= 86.0 * CGFloat(dt)
+            inst.currentAnimation = .walk
+            inst.frameCursor += dt * 8.4
+            transform.pivotsFromCenter = true
+            transform.rotationDegrees = (side < 0) ? -90.0 : 90.0
+
             if inst.position.y <= floorY {
                 inst.position.y = floorY
-                inst.triggerSquish(duration: 0.34, amplitude: 0.19)
+                inst.position.x = (side < 0) ? screenMinX : screenMaxX
+                inst.facingRight = (side < 0)
+                transform.pivotsFromCenter = false
+                transform.rotationDegrees = 0
+                inst.triggerSquish(duration: 0.32, amplitude: 0.18)
                 transitionToNextRoutine(
                     inst,
                     floorMinX: screenMinX,
@@ -1320,13 +1419,21 @@ public final class DesktopStageController {
                 transform.hopOffsetY = 9.0
             }
             inst.facingRight = delta > 0
-            let baseWalk = min(64.0, max(34.0, CGFloat(latestVitalInput.moveSpeedPointsPerSec) * 0.58)) * speedScale
+            let carryingOnBack = (inst.carriedLoot?.preferredGrip == .onBack)
+            let carryWeightFactor: CGFloat = carryingOnBack ? 0.84 : 1.0
+            let baseWalk = min(64.0, max(34.0, CGFloat(latestVitalInput.moveSpeedPointsPerSec) * 0.58)) * speedScale * carryWeightFactor
             let easeFactor = min(1.0, max(0.50, remainingDist / 26.0))
             let step = min(remainingDist, baseWalk * easeFactor * CGFloat(dt))
             inst.position.x += (delta > 0 ? step : -step)
             inst.currentAnimation = .walk
-            inst.frameCursor += dt * Double(5.6 * speedScale)
-            transform.hopOffsetY = max(transform.hopOffsetY, abs(sin(CGFloat(inst.frameCursor) * .pi)) * 2.0)
+            inst.frameCursor += dt * Double(5.6 * speedScale * carryWeightFactor)
+            if carryingOnBack {
+                // Physical forward effort lean + heavier step bounce when hauling cargo strapped on the back!
+                transform.rotationDegrees = inst.facingRight ? -4.5 : 4.5
+                transform.hopOffsetY = max(transform.hopOffsetY, abs(sin(CGFloat(inst.frameCursor) * .pi)) * 2.8)
+            } else {
+                transform.hopOffsetY = max(transform.hopOffsetY, abs(sin(CGFloat(inst.frameCursor) * .pi)) * 2.0)
+            }
             inst.routine = .targetStroll(targetX: target, speedScale: speedScale, midHopAtDistance: midHopDist)
 
         case .vitalBurst(let rawTarget, let remaining):
@@ -1445,20 +1552,29 @@ public final class DesktopStageController {
             let progress = min(1.0, CGFloat(nextElapsed / total))
 
             if inst.pendingDockLoot == nil {
+                let pf = DockAndScreenLayout.playfield(
+                    containing: inst.position,
+                    from: cachedPlayfields.isEmpty ? DockAndScreenLayout.allResolvedPlayfields() : cachedPlayfields
+                )
+                let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
                 let seam = inst.pendingDockSeamAnchor ?? CGPoint(x: inst.position.x + 56, y: floorY + 6)
-                inst.pendingDockLoot = lootCatalog.pickDugUpDockPrize(dockReturnAnchor: seam, rng: &rng)
+                inst.pendingDockLoot = lootCatalog.pickDugUpDockPrize(
+                    playfield: pf,
+                    panelSize: panelSize,
+                    dockReturnAnchor: seam,
+                    rng: &rng
+                )
             }
-            if dockEdge == .left {
-                inst.facingRight = false
-            } else if dockEdge == .right {
-                inst.facingRight = true
+            if dockEdge == .left || dockEdge == .right {
+                transform.pivotsFromCenter = true
+                transform.rotationDegrees = (dockEdge == .left ? -90.0 : 90.0) + CGFloat(sin(nextElapsed * 24.0)) * 3.0
+            } else {
+                let lean: CGFloat = inst.facingRight ? -11.0 : 11.0
+                transform.rotationDegrees = lean + CGFloat(sin(nextElapsed * 24.0)) * 2.5
             }
 
-            // Rapid paw digging animation + forward lean + excited micro-bob
             inst.currentAnimation = .run
             inst.frameCursor += dt * 13.5
-            let lean: CGFloat = inst.facingRight ? -11.0 : 11.0
-            transform.rotationDegrees = lean + CGFloat(sin(nextElapsed * 24.0)) * 2.5
             transform.hopOffsetY = abs(CGFloat(sin(nextElapsed * 18.0))) * 2.6
 
             let emerge = max(0, (progress - 0.42) / 0.55)
@@ -1472,13 +1588,19 @@ public final class DesktopStageController {
             if nextElapsed >= total {
                 if let prize = inst.pendingDockLoot {
                     inst.carriedLoot = prize
-                    inst.carriedLootRemaining = Double.random(in: 11.0...17.0)
+                    inst.carriedLootRemaining = Double.random(in: 12.0...18.0)
+                }
+                if let seam = inst.pendingDockSeamAnchor {
+                    lootStage.showDockPluckedGhost(at: seam, edge: dockEdge, label: "")
                 }
                 inst.pendingDockLoot = nil
                 inst.pendingDockSeamAnchor = nil
+                inst.pendingLiveDockTile = nil
                 inst.anticsCooldown = Double.random(in: 14.0...24.0)
                 transform.dockMischief = .none
+                transform.pivotsFromCenter = false
                 transform.rotationDegrees = 0
+                inst.position.y = floorY
                 inst.triggerSquish(duration: 0.32, amplitude: 0.19)
                 let celebrateDrift: CGFloat = inst.facingRight ? 38 : -38
                 inst.routine = .playfulHop(elapsed: 0, totalDuration: 0.72, hops: 2, driftVelocityX: celebrateDrift)
@@ -1492,25 +1614,36 @@ public final class DesktopStageController {
             let progress = min(1.0, CGFloat(nextElapsed / total))
 
             if inst.pendingDockLoot == nil {
-                let seam = inst.pendingDockSeamAnchor ?? CGPoint(x: inst.position.x + 56, y: floorY + 6)
-                inst.pendingDockLoot = lootCatalog.pickRandomDockLoot(dockReturnAnchor: seam, rng: &rng).loot
-                inst.pendingDockSeamAnchor = seam
-            }
-            if dockEdge == .left {
-                inst.facingRight = false
-            } else if dockEdge == .right {
-                inst.facingRight = true
+                let pf = DockAndScreenLayout.playfield(
+                    containing: inst.position,
+                    from: cachedPlayfields.isEmpty ? DockAndScreenLayout.allResolvedPlayfields() : cachedPlayfields
+                )
+                let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
+                if let live = lootCatalog.pickLiveDockTarget(
+                    playfield: pf,
+                    panelSize: panelSize,
+                    preferPluckableNonRunning: true,
+                    rng: &rng
+                ) {
+                    inst.pendingLiveDockTile = live.tile
+                    inst.pendingDockLoot = live.loot
+                    inst.pendingDockSeamAnchor = live.slot.dockSeamAnchor
+                }
             }
 
             let popMoment: CGFloat = 0.64
             if progress < popMoment {
-                // Tugging backward with strain wobble!
                 let tugP = progress / popMoment
                 inst.currentAnimation = .walk
                 inst.frameCursor += dt * 7.5
-                let pullLean: CGFloat = inst.facingRight ? 17.5 : -17.5
-                let strainShake = CGFloat(sin(nextElapsed * 36.0)) * 2.4
-                transform.rotationDegrees = pullLean + strainShake
+                let strainShake = CGFloat(sin(nextElapsed * 36.0)) * 2.6
+                if dockEdge == .left || dockEdge == .right {
+                    transform.pivotsFromCenter = true
+                    transform.rotationDegrees = (dockEdge == .left ? -90.0 : 90.0) + strainShake
+                } else {
+                    let pullLean: CGFloat = inst.facingRight ? 18.0 : -18.0
+                    transform.rotationDegrees = pullLean + strainShake
+                }
                 transform.scaleX *= 1.04
                 transform.scaleY *= 0.95
                 transform.dockMischief = .plucking(
@@ -1520,13 +1653,17 @@ public final class DesktopStageController {
                     dockEdge: dockEdge
                 )
             } else {
-                // POP! Icon snaps free into the pup's mouth + dashed empty slot appears at Dock seam!
+                // POP! Actually remove eligible pinned app from the real macOS Dock + load onto pup's back/jaws!
                 if inst.carriedLoot == nil, let stolen = inst.pendingDockLoot {
                     inst.carriedLoot = stolen
-                    inst.carriedLootRemaining = Double.random(in: 12.0...19.0)
+                    inst.carriedLootRemaining = Double.random(in: 14.0...22.0)
+                    if let liveTile = inst.pendingLiveDockTile {
+                        _ = RealDesktopAndDockBridge.shared.pluckRealPinnedDockTileIfEligible(liveTile)
+                    }
                     let seam = inst.pendingDockSeamAnchor ?? CGPoint(x: inst.position.x + 56, y: floorY + 6)
                     lootStage.showDockPluckedGhost(at: seam, edge: dockEdge, label: stolen.title)
                     inst.pendingDockLoot = nil
+                    inst.pendingLiveDockTile = nil
                     inst.triggerSquish(duration: 0.34, amplitude: 0.22)
                 }
                 let popP = min(1.0, (progress - popMoment) / max(0.05, 1.0 - popMoment))
@@ -1546,24 +1683,26 @@ public final class DesktopStageController {
             if nextElapsed >= total {
                 inst.pendingDockLoot = nil
                 inst.pendingDockSeamAnchor = nil
-                inst.anticsCooldown = Double.random(in: 15.0...26.0)
+                inst.pendingLiveDockTile = nil
+                inst.anticsCooldown = Double.random(in: 16.0...28.0)
                 transform.dockMischief = .none
+                transform.pivotsFromCenter = false
                 transform.rotationDegrees = 0
-                // Immediately trot away proudly carrying the stolen Dock icon!
+                inst.position.y = floorY
                 let getawayTarget = PupBehaviorPlanner.pickNearbyDestination(
                     from: inst.position.x,
                     minX: floorMinX,
                     maxX: floorMaxX,
-                    minDist: 110,
-                    maxDist: 280,
+                    minDist: 120,
+                    maxDist: 300,
                     rng: &rng
                 )
-                inst.routine = .targetStroll(targetX: getawayTarget, speedScale: 1.22, midHopAtDistance: 85)
+                inst.routine = .targetStroll(targetX: getawayTarget, speedScale: 1.18, midHopAtDistance: 85)
             } else {
                 inst.routine = .pluckDockIcon(elapsed: nextElapsed, totalDuration: total, dockEdge: dockEdge)
             }
 
-        case .parachuteDrop, .propellerFlight, .wallClimb, .wallPeek, .ceilingWalk, .wallSlide:
+        case .parachuteDrop, .propellerFlight, .wallClimb, .wallPeek, .approachDockSlot, .wallSlide:
             break
         }
     }
@@ -1602,33 +1741,69 @@ public final class DesktopStageController {
         inst.routine = decision.routine
         inst.burstCooldown = decision.newBurstCooldown
 
+        let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
         switch decision.routine {
-        case .digDock(_, _, let edge):
-            let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
-            let seamX = inst.position.x + panelSize.width * 0.5
-            let seamPt: CGPoint = switch edge {
-            case .left: CGPoint(x: pf.walkableFrame.minX, y: inst.position.y + 32)
-            case .right: CGPoint(x: pf.walkableFrame.maxX, y: inst.position.y + 32)
-            case .bottom, .hiddenOrNone: CGPoint(x: seamX, y: pf.walkableFrame.minY)
+        case .digDock:
+            inst.anticsCooldown = Double.random(in: 15.0...25.0)
+            if let live = lootCatalog.pickLiveDockTarget(
+                playfield: pf,
+                panelSize: panelSize,
+                preferPluckableNonRunning: false,
+                rng: &rng
+            ) {
+                inst.pendingLiveDockTile = live.tile
+                inst.pendingDockSeamAnchor = live.slot.dockSeamAnchor
+                inst.pendingDockLoot = lootCatalog.pickDugUpDockPrize(
+                    playfield: pf,
+                    panelSize: panelSize,
+                    dockReturnAnchor: live.slot.dockSeamAnchor,
+                    rng: &rng
+                )
+                inst.routine = .approachDockSlot(
+                    targetX: live.slot.pupOrigin.x,
+                    targetY: live.slot.pupOrigin.y,
+                    dockEdge: live.slot.dockEdge,
+                    preferPluck: false
+                )
             }
-            inst.pendingDockSeamAnchor = seamPt
-            inst.pendingDockLoot = lootCatalog.pickDugUpDockPrize(dockReturnAnchor: seamPt, rng: &rng)
-            inst.anticsCooldown = Double.random(in: 14.0...24.0)
 
-        case .pluckDockIcon(_, _, let edge):
-            let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
-            let seamX = inst.position.x + panelSize.width * 0.5
-            let seamPt: CGPoint = switch edge {
-            case .left: CGPoint(x: pf.walkableFrame.minX, y: inst.position.y + 32)
-            case .right: CGPoint(x: pf.walkableFrame.maxX, y: inst.position.y + 32)
-            case .bottom, .hiddenOrNone: CGPoint(x: seamX, y: pf.walkableFrame.minY)
+        case .pluckDockIcon:
+            inst.anticsCooldown = Double.random(in: 16.0...28.0)
+            if let live = lootCatalog.pickLiveDockTarget(
+                playfield: pf,
+                panelSize: panelSize,
+                preferPluckableNonRunning: true,
+                rng: &rng
+            ) {
+                inst.pendingLiveDockTile = live.tile
+                inst.pendingDockSeamAnchor = live.slot.dockSeamAnchor
+                inst.pendingDockLoot = live.loot
+                inst.routine = .approachDockSlot(
+                    targetX: live.slot.pupOrigin.x,
+                    targetY: live.slot.pupOrigin.y,
+                    dockEdge: live.slot.dockEdge,
+                    preferPluck: true
+                )
             }
-            inst.pendingDockSeamAnchor = seamPt
-            inst.pendingDockLoot = lootCatalog.pickRandomDockLoot(dockReturnAnchor: seamPt, rng: &rng).loot
+
+        case .propellerFlight(let el, let dur, var tx, var ty, var shouldSnatch, let did):
             inst.anticsCooldown = Double.random(in: 15.0...26.0)
-
-        case .propellerFlight:
-            inst.anticsCooldown = Double.random(in: 14.0...25.0)
+            if shouldSnatch, let realDesktop = lootCatalog.pickRealDesktopFileTarget(rng: &rng) {
+                inst.pendingRealDesktopItem = realDesktop.desktopItem
+                inst.pendingDockLoot = realDesktop.loot
+                tx = min(max(floorMinX + 12, realDesktop.desktopItem.appKitPosition.x - panelSize.width * 0.5), floorMaxX - 12)
+                ty = min(max(floorY + 12, realDesktop.desktopItem.appKitPosition.y - panelSize.height * 0.38), ceilingMaxY - 12)
+            } else {
+                shouldSnatch = false
+            }
+            inst.routine = .propellerFlight(
+                elapsed: el,
+                totalDuration: dur,
+                targetX: tx,
+                targetY: ty,
+                snatchesDesktopIcon: shouldSnatch,
+                didSnatch: did
+            )
 
         default:
             break
@@ -1770,10 +1945,17 @@ public final class DesktopStageController {
         let baseFrame = frames[max(0, idx)]
 
         let isAirborneOrWall: Bool = switch inst.routine {
-        case .parachuteDrop, .propellerFlight, .wallClimb, .wallPeek, .ceilingWalk, .wallSlide:
+        case .parachuteDrop, .propellerFlight, .wallClimb, .wallPeek, .approachDockSlot, .wallSlide:
             true
         default:
             inst.isDragging || transform.hopOffsetY > 4.0
+        }
+
+        let isFlyingPose: Bool = switch inst.routine {
+        case .parachuteDrop, .propellerFlight:
+            true
+        default:
+            inst.isDragging
         }
 
         var finalTransform = transform
@@ -1789,11 +1971,15 @@ public final class DesktopStageController {
             feverColor: RGBAColor(hex: inst.pack.manifest.palette.feverTintHex)
         )
         let canvas = inst.panel.canvasView
+        canvas.characterID = inst.characterID
         canvas.baseSilhouetteMask = SpriteSilhouetteCache.mask(for: baseFrame)
         canvas.facingRightForHitTest = inst.facingRight
         canvas.emergingDockIcon = inst.pendingDockLoot?.iconImage
         if let carried = inst.carriedLoot {
+            let activeGrip: CarryGripStyle = isFlyingPose ? .huggedInPaws : carried.preferredGrip
             canvas.carriedLootVisual = CarriedLootVisual(
+                characterID: inst.characterID,
+                gripStyle: activeGrip,
                 iconImage: carried.iconImage,
                 labelText: carried.showsFinderLabelPill ? carried.title : nil,
                 facingRight: inst.facingRight,

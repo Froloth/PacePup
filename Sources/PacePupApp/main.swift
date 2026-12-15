@@ -100,7 +100,8 @@ final class PacePupAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let floatingCount = cgWindows.filter {
-            ($0[kCGWindowLayer as String] as? Int) == NSWindow.Level.floating.rawValue
+            let layer = ($0[kCGWindowLayer as String] as? Int) ?? 0
+            return layer == PupCompanionPanel.companionWindowLevel.rawValue || layer == NSWindow.Level.floating.rawValue
         }.count
 
         let report = VerificationReport(

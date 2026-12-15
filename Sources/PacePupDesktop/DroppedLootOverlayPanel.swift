@@ -126,7 +126,7 @@ public final class StashedDesktopLootEntry {
         p.hasShadow = false
         p.hidesOnDeactivate = false
         p.isFloatingPanel = true
-        p.level = .floating
+        p.level = PupCompanionPanel.companionWindowLevel
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         p.ignoresMouseEvents = true
 
@@ -181,7 +181,7 @@ public final class DesktopLootStageManager {
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.hidesOnDeactivate = false
-        panel.level = .floating
+        panel.level = PupCompanionPanel.companionWindowLevel
         panel.ignoresMouseEvents = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
 

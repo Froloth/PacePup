@@ -10,19 +10,25 @@ public enum PupDockMischiefOverlay: Sendable, Equatable {
     case plucking(tugProgress: CGFloat, popBurstProgress: CGFloat, facingRight: Bool, dockEdge: DockPlacement)
 }
 
-/// Visual state for an icon or treasure held in the pup's mouth.
+/// Visual state for an icon or treasure physically gripped in the jaws, strapped on the back, or hugged in paws.
 public struct CarriedLootVisual: Sendable, Equatable {
+    public var characterID: String
+    public var gripStyle: CarryGripStyle
     public var iconImage: CGImage
     public var labelText: String?
     public var facingRight: Bool
     public var bobPhase: Double
 
     public init(
+        characterID: String = "boksili",
+        gripStyle: CarryGripStyle = .inMouth,
         iconImage: CGImage,
         labelText: String?,
         facingRight: Bool,
         bobPhase: Double
     ) {
+        self.characterID = characterID
+        self.gripStyle = gripStyle
         self.iconImage = iconImage
         self.labelText = labelText
         self.facingRight = facingRight
@@ -30,7 +36,9 @@ public struct CarriedLootVisual: Sendable, Equatable {
     }
 
     public static func == (lhs: CarriedLootVisual, rhs: CarriedLootVisual) -> Bool {
-        lhs.iconImage === rhs.iconImage
+        lhs.characterID == rhs.characterID
+            && lhs.gripStyle == rhs.gripStyle
+            && lhs.iconImage === rhs.iconImage
             && lhs.labelText == rhs.labelText
             && lhs.facingRight == rhs.facingRight
             && abs(lhs.bobPhase - rhs.bobPhase) < 0.0001
@@ -43,6 +51,7 @@ public struct PupPoseTransform: Sendable, Equatable {
     public var rotationDegrees: CGFloat
     public var hopOffsetY: CGFloat
     public var pivotsFromTop: Bool
+    public var pivotsFromCenter: Bool
     public var showsParachute: Bool
     public var parachuteDeployProgress: CGFloat
     public var showsPropeller: Bool
@@ -58,6 +67,7 @@ public struct PupPoseTransform: Sendable, Equatable {
         rotationDegrees: CGFloat = 0.0,
         hopOffsetY: CGFloat = 0.0,
         pivotsFromTop: Bool = false,
+        pivotsFromCenter: Bool = false,
         showsParachute: Bool = false,
         parachuteDeployProgress: CGFloat = 1.0,
         showsPropeller: Bool = false,
@@ -72,6 +82,7 @@ public struct PupPoseTransform: Sendable, Equatable {
         self.rotationDegrees = rotationDegrees
         self.hopOffsetY = hopOffsetY
         self.pivotsFromTop = pivotsFromTop
+        self.pivotsFromCenter = pivotsFromCenter
         self.showsParachute = showsParachute
         self.parachuteDeployProgress = parachuteDeployProgress
         self.showsPropeller = showsPropeller
@@ -91,6 +102,7 @@ public final class PupCanvasView: NSView {
         didSet { needsDisplay = true }
     }
     /// Unflipped base character frame mask used for pixel-accurate silhouette hit-testing.
+    public var characterID: String = "boksili"
     public var baseSilhouetteMask: SpriteSilhouetteMask?
     public var facingRightForHitTest: Bool = true
 
@@ -153,7 +165,10 @@ public final class PupCanvasView: NSView {
     }
 
     public func currentRotationPivot(for spriteRect: CGRect) -> CGPoint {
-        CGPoint(
+        if poseTransform.pivotsFromCenter {
+            return CGPoint(x: spriteRect.midX, y: spriteRect.midY)
+        }
+        return CGPoint(
             x: spriteRect.midX,
             y: poseTransform.showsParachute
                 ? spriteRect.maxY + spriteSizePoints * 0.28
@@ -170,6 +185,8 @@ public final class PupCanvasView: NSView {
         let lootHitRect: CGRect? = if let carried = carriedLootVisual {
             PropellerAndMischiefRenderer.carriedLootRect(
                 for: spriteRect,
+                characterID: carried.characterID,
+                gripStyle: carried.gripStyle,
                 facingRight: carried.facingRight,
                 hasLabel: carried.labelText != nil
             )
@@ -285,12 +302,23 @@ public final class PupCanvasView: NSView {
             )
         }
 
+        if let carried = carriedLootVisual {
+            PropellerAndMischiefRenderer.drawCarriedLootBehindCharacter(
+                in: ctx,
+                spriteRect: spriteRect,
+                visual: carried,
+                accentHex: poseTransform.accentHex
+            )
+        }
+
         ctx.draw(cg, in: spriteRect)
 
         if poseTransform.showsPropeller && poseTransform.propellerDeployProgress > 0.02 {
             PropellerAndMischiefRenderer.drawPropellerHat(
                 in: ctx,
                 spriteRect: spriteRect,
+                characterID: characterID,
+                facingRight: facingRightForHitTest,
                 accentHex: poseTransform.accentHex,
                 deployProgress: poseTransform.propellerDeployProgress,
                 rotorAngle: poseTransform.propellerRotorAngle,
@@ -302,7 +330,8 @@ public final class PupCanvasView: NSView {
             PropellerAndMischiefRenderer.drawCarriedLoot(
                 in: ctx,
                 spriteRect: spriteRect,
-                visual: carried
+                visual: carried,
+                accentHex: poseTransform.accentHex
             )
         }
 
@@ -321,6 +350,12 @@ public final class PupCanvasView: NSView {
 
 @MainActor
 public final class PupCompanionPanel: NSPanel {
+    /// Renders above the macOS Dock (`kCGDockWindowLevel = 20`) and below the menu bar (`25`)
+    /// so pups digging or plucking Dock icons appear right on top of the Dock bar instead of behind it.
+    public static var companionWindowLevel: NSWindow.Level {
+        NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 1)
+    }
+
     public let canvasView = PupCanvasView()
 
     public init(contentRect: NSRect) {
@@ -335,7 +370,7 @@ public final class PupCompanionPanel: NSPanel {
         hasShadow = false
         hidesOnDeactivate = false
         isFloatingPanel = true
-        level = .floating
+        level = Self.companionWindowLevel
         isMovableByWindowBackground = false
         animationBehavior = .none
         titleVisibility = .hidden
@@ -364,7 +399,7 @@ public final class PupCompanionPanel: NSPanel {
             behavior.insert(.fullScreenDisallowsTiling)
         }
         collectionBehavior = behavior
-        level = .floating
+        level = Self.companionWindowLevel
         hidesOnDeactivate = false
         if config.clickThroughEnabled {
             ignoresMouseEvents = true

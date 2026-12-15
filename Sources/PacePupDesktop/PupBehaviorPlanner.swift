@@ -23,9 +23,9 @@ public enum PupRoutine: Sendable, Equatable {
     case wallClimb(side: Int, targetY: CGFloat)
     /// Pausing on the side wall to peek inward at the workspace.
     case wallPeek(side: Int, remaining: Double)
-    /// Walking upside-down/dangling along the top menu bar ceiling before parachuting down.
-    case ceilingWalk(direction: CGFloat, remaining: Double)
-    /// Sliding smoothly down the side wall onto the floor.
+    /// Physically running or climbing to a specific live Dock icon coordinate before digging or plucking.
+    case approachDockSlot(targetX: CGFloat, targetY: CGFloat, dockEdge: DockPlacement, preferPluck: Bool)
+    /// Sliding/walking nose-down smoothly down the side wall onto the floor.
     case wallSlide(side: Int)
     /// Dizzy wobble after swirling the mouse cursor around the pup.
     case dizzySwirl(remaining: Double)
