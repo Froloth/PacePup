@@ -35,7 +35,11 @@ public enum PupRoutine: Sendable, Equatable {
     case digDock(elapsed: Double, totalDuration: Double, dockEdge: DockPlacement)
     /// Leaning back and tugging an actual app icon out of the Dock until it pops into the pup's mouth.
     case pluckDockIcon(elapsed: Double, totalDuration: Double, dockEdge: DockPlacement)
-    /// Wearing a spinning pastel propeller cap to cruise through desktop air (optionally swooping a Desktop icon).
+    /// Walking along a perched text line to a specific word coordinate before tugging the word out.
+    case approachTextToken(targetX: CGFloat)
+    /// Leaning back on a text line and non-destructively tugging a syntax-highlighted word chip into the pup's jaws!
+    case pluckTextToken(elapsed: Double, totalDuration: Double)
+    /// Wearing a spinning pastel propeller cap to cruise through desktop air (optionally swooping a Desktop icon or editor word).
     case propellerFlight(
         elapsed: Double,
         totalDuration: Double,
@@ -55,9 +59,12 @@ public struct PupDecisionContext: Sendable {
     public var floorY: CGFloat
     public var ceilingMaxY: CGFloat
     public var isOnWindowPerch: Bool
+    public var isOnTextLinePerch: Bool
+    public var hasVisibleEditorTextLines: Bool
     public var dockPlacement: DockPlacement
     public var isCarryingLoot: Bool
     public var playfulAnticsEnabled: Bool
+    public var textSnatchMischiefEnabled: Bool
     public var anticsCooldownRemaining: Double
     public var wallClimbCooldownRemaining: Double
     public var vitalMode: DesktopActivityMode
@@ -71,9 +78,12 @@ public struct PupDecisionContext: Sendable {
         floorY: CGFloat,
         ceilingMaxY: CGFloat,
         isOnWindowPerch: Bool,
+        isOnTextLinePerch: Bool = false,
+        hasVisibleEditorTextLines: Bool = false,
         dockPlacement: DockPlacement = .bottom,
         isCarryingLoot: Bool = false,
         playfulAnticsEnabled: Bool = true,
+        textSnatchMischiefEnabled: Bool = false,
         anticsCooldownRemaining: Double = 0.0,
         wallClimbCooldownRemaining: Double = 0.0,
         vitalMode: DesktopActivityMode,
@@ -86,9 +96,12 @@ public struct PupDecisionContext: Sendable {
         self.floorY = floorY
         self.ceilingMaxY = ceilingMaxY
         self.isOnWindowPerch = isOnWindowPerch
+        self.isOnTextLinePerch = isOnTextLinePerch
+        self.hasVisibleEditorTextLines = hasVisibleEditorTextLines
         self.dockPlacement = dockPlacement
         self.isCarryingLoot = isCarryingLoot
         self.playfulAnticsEnabled = playfulAnticsEnabled
+        self.textSnatchMischiefEnabled = textSnatchMischiefEnabled
         self.anticsCooldownRemaining = anticsCooldownRemaining
         self.wallClimbCooldownRemaining = wallClimbCooldownRemaining
         self.vitalMode = vitalMode
@@ -206,6 +219,17 @@ public enum PupBehaviorPlanner {
             let nearRight = (context.floorMaxX - context.currentX) < 76
             if (nearLeft || nearRight), Double.random(in: 0...1, using: &rng) < 0.28 {
                 return makeWallClimbDecision(nearLeft: nearLeft, context: context, rng: &rng)
+            }
+        }
+
+        // 4.4 Text-Token Plucking Mischief when perched on a code line OR flying up from the floor into an open editor!
+        if context.textSnatchMischiefEnabled,
+           !context.isCarryingLoot,
+           context.anticsCooldownRemaining <= 0 {
+            if context.isOnTextLinePerch && Double.random(in: 0...1, using: &rng) < 0.44 {
+                return (.pluckTextToken(elapsed: 0, totalDuration: 1.45), context.burstCooldownRemaining)
+            } else if context.hasVisibleEditorTextLines && Double.random(in: 0...1, using: &rng) < 0.25 {
+                return (.pluckTextToken(elapsed: 0, totalDuration: 1.45), context.burstCooldownRemaining)
             }
         }
 

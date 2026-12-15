@@ -44,6 +44,8 @@ public struct DesktopSpaceConfiguration: Codable, Sendable, Equatable {
     public var pupScale: Double
     public var showsStatusBubbles: Bool
     public var playfulAnticsEnabled: Bool
+    public var textLinePerchingEnabled: Bool
+    public var textSnatchMischiefEnabled: Bool
 
     public init(
         isEnabled: Bool = true,
@@ -52,7 +54,9 @@ public struct DesktopSpaceConfiguration: Codable, Sendable, Equatable {
         clickThroughEnabled: Bool = false,
         pupScale: Double = 1.0,
         showsStatusBubbles: Bool = true,
-        playfulAnticsEnabled: Bool = true
+        playfulAnticsEnabled: Bool = true,
+        textLinePerchingEnabled: Bool = true,
+        textSnatchMischiefEnabled: Bool = true
     ) {
         self.isEnabled = isEnabled
         self.followsAllDesktopSpaces = followsAllDesktopSpaces
@@ -61,5 +65,7 @@ public struct DesktopSpaceConfiguration: Codable, Sendable, Equatable {
         self.pupScale = min(1.8, max(0.6, pupScale))
         self.showsStatusBubbles = showsStatusBubbles
         self.playfulAnticsEnabled = playfulAnticsEnabled
+        self.textLinePerchingEnabled = textLinePerchingEnabled
+        self.textSnatchMischiefEnabled = textSnatchMischiefEnabled
     }
 }

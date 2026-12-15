@@ -16,6 +16,7 @@ public final class PacePupCoordinator {
     public var preferences: PersistedAppPreferences
     public private(set) var telemetryFrame: TelemetryFrame
     public private(set) var availablePacks: [LoadedCharacterPack] = []
+    public private(set) var accessibilityGranted: Bool = DesktopTextLineScanner.isAccessibilityTrusted
 
     public var onMenuBarNeedsRefresh: (() -> Void)?
     public var onOpenSettingsRequested: (() -> Void)?
@@ -46,7 +47,9 @@ public final class PacePupCoordinator {
             clickThroughEnabled: preferences.clickThroughEnabled,
             pupScale: preferences.pupScale,
             showsStatusBubbles: false,
-            playfulAnticsEnabled: preferences.playfulAnticsEnabled
+            playfulAnticsEnabled: preferences.playfulAnticsEnabled,
+            textLinePerchingEnabled: preferences.textLinePerchingEnabled,
+            textSnatchMischiefEnabled: preferences.textSnatchMischiefEnabled
         )
         self.desktopStage = DesktopStageController(
             packRepository: packRepository,
@@ -153,6 +156,50 @@ public final class PacePupCoordinator {
         syncDesktopConfiguration()
     }
 
+    public func setTextLinePerchingEnabled(_ enabled: Bool) {
+        preferences.textLinePerchingEnabled = enabled
+        if enabled && !DesktopTextLineScanner.isAccessibilityTrusted {
+            DesktopTextLineScanner.requestAccessibilityPermissionPrompt()
+        }
+        syncDesktopConfiguration()
+    }
+
+    public func setTextSnatchMischiefEnabled(_ enabled: Bool) {
+        preferences.textSnatchMischiefEnabled = enabled
+        if enabled && !DesktopTextLineScanner.isAccessibilityTrusted {
+            DesktopTextLineScanner.requestAccessibilityPermissionPrompt()
+        }
+        syncDesktopConfiguration()
+    }
+
+    public func triggerTextTokenSnatch(instanceID: String? = nil) {
+        if !preferences.desktopEnabled {
+            setDesktopEnabled(true)
+        }
+        if !DesktopTextLineScanner.isAccessibilityTrusted {
+            DesktopTextLineScanner.requestAccessibilityPermissionPrompt()
+            return
+        }
+        desktopStage.triggerTextTokenSnatch(instanceID: instanceID)
+    }
+
+    public func quitApplication() {
+        NSApplication.shared.terminate(nil)
+    }
+
+    public var isAccessibilityTrusted: Bool {
+        accessibilityGranted
+    }
+
+    public func requestAccessibilityPermissionPrompt() {
+        let trusted = DesktopTextLineScanner.requestAccessibilityPermissionPrompt()
+        accessibilityGranted = trusted
+        if !trusted,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     public func triggerPropellerFlight(instanceID: String? = nil) {
         if !preferences.desktopEnabled {
             setDesktopEnabled(true)
@@ -239,13 +286,19 @@ public final class PacePupCoordinator {
                 clickThroughEnabled: preferences.clickThroughEnabled,
                 pupScale: preferences.pupScale,
                 showsStatusBubbles: false,
-                playfulAnticsEnabled: preferences.playfulAnticsEnabled
+                playfulAnticsEnabled: preferences.playfulAnticsEnabled,
+                textLinePerchingEnabled: preferences.textLinePerchingEnabled,
+                textSnatchMischiefEnabled: preferences.textSnatchMischiefEnabled
             )
         )
     }
 
     private func handleTelemetryUpdate(_ frame: TelemetryFrame) {
         self.telemetryFrame = frame
+        let trustedNow = DesktopTextLineScanner.isAccessibilityTrusted
+        if trustedNow != accessibilityGranted {
+            accessibilityGranted = trustedNow
+        }
         let desktopMode: DesktopActivityMode = switch frame.vital.mood {
         case .resting: .resting
         case .calm: .calm

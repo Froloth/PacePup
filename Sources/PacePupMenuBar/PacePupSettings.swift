@@ -55,6 +55,8 @@ public struct PersistedAppPreferences: Codable, Sendable, Equatable {
     public var feverMemoryThreshold: Double
     public var invertRunnerSpeedUnderLoad: Bool
     public var playfulAnticsEnabled: Bool
+    public var textLinePerchingEnabled: Bool
+    public var textSnatchMischiefEnabled: Bool
 
     public init(
         primaryCharacterID: String = "boksili",
@@ -68,7 +70,9 @@ public struct PersistedAppPreferences: Codable, Sendable, Equatable {
         feverCPUThreshold: Double = 78.0,
         feverMemoryThreshold: Double = 93.0,
         invertRunnerSpeedUnderLoad: Bool = false,
-        playfulAnticsEnabled: Bool = true
+        playfulAnticsEnabled: Bool = true,
+        textLinePerchingEnabled: Bool = true,
+        textSnatchMischiefEnabled: Bool = true
     ) {
         self.primaryCharacterID = primaryCharacterID
         self.activeDesktopCharacterIDs = activeDesktopCharacterIDs
@@ -82,6 +86,8 @@ public struct PersistedAppPreferences: Codable, Sendable, Equatable {
         self.feverMemoryThreshold = feverMemoryThreshold
         self.invertRunnerSpeedUnderLoad = invertRunnerSpeedUnderLoad
         self.playfulAnticsEnabled = playfulAnticsEnabled
+        self.textLinePerchingEnabled = textLinePerchingEnabled
+        self.textSnatchMischiefEnabled = textSnatchMischiefEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -99,6 +105,8 @@ public struct PersistedAppPreferences: Codable, Sendable, Equatable {
         self.feverMemoryThreshold = try c.decodeIfPresent(Double.self, forKey: .feverMemoryThreshold) ?? defaults.feverMemoryThreshold
         self.invertRunnerSpeedUnderLoad = try c.decodeIfPresent(Bool.self, forKey: .invertRunnerSpeedUnderLoad) ?? defaults.invertRunnerSpeedUnderLoad
         self.playfulAnticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .playfulAnticsEnabled) ?? true
+        self.textLinePerchingEnabled = try c.decodeIfPresent(Bool.self, forKey: .textLinePerchingEnabled) ?? true
+        self.textSnatchMischiefEnabled = try c.decodeIfPresent(Bool.self, forKey: .textSnatchMischiefEnabled) ?? true
     }
 
     private static let storageKey = "com.froloth.pacepup.preferences.v3"

@@ -15,6 +15,7 @@ public struct CarriedLootVisual: Sendable, Equatable {
     public var characterID: String
     public var gripStyle: CarryGripStyle
     public var iconImage: CGImage
+    public var iconAspectRatio: CGFloat
     public var labelText: String?
     public var facingRight: Bool
     public var bobPhase: Double
@@ -23,6 +24,7 @@ public struct CarriedLootVisual: Sendable, Equatable {
         characterID: String = "boksili",
         gripStyle: CarryGripStyle = .inMouth,
         iconImage: CGImage,
+        iconAspectRatio: CGFloat = 1.0,
         labelText: String?,
         facingRight: Bool,
         bobPhase: Double
@@ -30,6 +32,7 @@ public struct CarriedLootVisual: Sendable, Equatable {
         self.characterID = characterID
         self.gripStyle = gripStyle
         self.iconImage = iconImage
+        self.iconAspectRatio = iconAspectRatio
         self.labelText = labelText
         self.facingRight = facingRight
         self.bobPhase = bobPhase
@@ -39,6 +42,7 @@ public struct CarriedLootVisual: Sendable, Equatable {
         lhs.characterID == rhs.characterID
             && lhs.gripStyle == rhs.gripStyle
             && lhs.iconImage === rhs.iconImage
+            && abs(lhs.iconAspectRatio - rhs.iconAspectRatio) < 0.001
             && lhs.labelText == rhs.labelText
             && lhs.facingRight == rhs.facingRight
             && abs(lhs.bobPhase - rhs.bobPhase) < 0.0001
@@ -188,7 +192,8 @@ public final class PupCanvasView: NSView {
                 characterID: carried.characterID,
                 gripStyle: carried.gripStyle,
                 facingRight: carried.facingRight,
-                hasLabel: carried.labelText != nil
+                hasLabel: carried.labelText != nil,
+                aspectRatio: carried.iconAspectRatio
             )
         } else {
             nil

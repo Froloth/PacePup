@@ -218,33 +218,36 @@ public enum PropellerAndMischiefRenderer {
         characterID: String = "boksili",
         gripStyle: CarryGripStyle = .inMouth,
         facingRight: Bool,
-        hasLabel: Bool
+        hasLabel: Bool,
+        aspectRatio: CGFloat = 1.0
     ) -> CGRect {
         let anatomy = CharacterAnatomyAnchors.forCharacter(characterID)
-        let iconSize = max(25.0, spriteRect.width * 0.35)
+        let isWideChip = aspectRatio > 1.15
+        let iconH = max(isWideChip ? 21.0 : 25.0, spriteRect.width * (isWideChip ? 0.27 : 0.35))
+        let iconW = min(spriteRect.width * 0.68, iconH * max(0.85, aspectRatio))
         let dir: CGFloat = facingRight ? 1.0 : -1.0
 
         switch gripStyle {
         case .onBack:
             let saddle = anatomy.point(in: spriteRect, uv: anatomy.backSaddleUV, facingRight: facingRight)
-            let cx = saddle.x - dir * (iconSize * 0.14)
-            let cy = saddle.y + iconSize * 0.28
-            return CGRect(x: cx - iconSize * 0.6, y: cy - iconSize * 0.6, width: iconSize * 1.2, height: iconSize * 1.2)
+            let cx = saddle.x - dir * (iconW * 0.14)
+            let cy = saddle.y + iconH * 0.28
+            return CGRect(x: cx - iconW * 0.6, y: cy - iconH * 0.6, width: iconW * 1.2, height: iconH * 1.2)
 
         case .huggedInPaws:
             let belly = anatomy.point(in: spriteRect, uv: anatomy.hugBellyUV, facingRight: facingRight)
-            return CGRect(x: belly.x - iconSize * 0.6, y: belly.y - iconSize * 0.6, width: iconSize * 1.2, height: iconSize * 1.2)
+            return CGRect(x: belly.x - iconW * 0.6, y: belly.y - iconH * 0.6, width: iconW * 1.2, height: iconH * 1.2)
 
         case .inMouth:
             let mouth = anatomy.point(in: spriteRect, uv: anatomy.mouthUV, facingRight: facingRight)
-            let cx = mouth.x + dir * (iconSize * 0.36)
-            let cy = mouth.y - iconSize * 0.34
+            let cx = mouth.x + dir * (iconW * 0.36)
+            let cy = mouth.y - iconH * 0.34
             let extraBottom: CGFloat = hasLabel ? 12.0 : 2.0
             return CGRect(
-                x: cx - iconSize * 0.55,
-                y: cy - iconSize * 0.55 - extraBottom,
-                width: iconSize * 1.1,
-                height: iconSize * 1.1 + extraBottom
+                x: cx - iconW * 0.55,
+                y: cy - iconH * 0.55 - extraBottom,
+                width: iconW * 1.1,
+                height: iconH * 1.1 + extraBottom
             )
         }
     }
@@ -259,20 +262,22 @@ public enum PropellerAndMischiefRenderer {
         guard visual.gripStyle == .onBack else { return }
         let anatomy = CharacterAnatomyAnchors.forCharacter(visual.characterID)
         let dir: CGFloat = visual.facingRight ? 1.0 : -1.0
-        let iconSize = max(27.0, spriteRect.width * 0.37)
+        let isWideChip = visual.iconAspectRatio > 1.15
+        let iconH = max(isWideChip ? 22.0 : 27.0, spriteRect.width * (isWideChip ? 0.28 : 0.37))
+        let iconW = min(spriteRect.width * 0.68, iconH * max(0.85, visual.iconAspectRatio))
         let bounce = CGFloat(abs(sin(visual.bobPhase * .pi))) * 2.2
         let saddlePt = anatomy.point(in: spriteRect, uv: anatomy.backSaddleUV, facingRight: visual.facingRight)
 
         // Position icon resting on the spine/back behind the character's head/ear!
         let center = CGPoint(
-            x: saddlePt.x - dir * (anatomy.isBiped ? iconSize * 0.22 : iconSize * 0.06),
-            y: saddlePt.y + (anatomy.isBiped ? iconSize * 0.14 : iconSize * 0.30) + bounce
+            x: saddlePt.x - dir * (anatomy.isBiped ? iconW * 0.22 : iconW * 0.06),
+            y: saddlePt.y + (anatomy.isBiped ? iconH * 0.14 : iconH * 0.30) + bounce
         )
         let iconRect = CGRect(
-            x: center.x - iconSize * 0.5,
-            y: center.y - iconSize * 0.5,
-            width: iconSize,
-            height: iconSize
+            x: center.x - iconW * 0.5,
+            y: center.y - iconH * 0.5,
+            width: iconW,
+            height: iconH
         )
         let tiltDeg: CGFloat = visual.facingRight ? (anatomy.isBiped ? 22.0 : 17.0) : (anatomy.isBiped ? -22.0 : -17.0)
 
@@ -366,14 +371,16 @@ public enum PropellerAndMischiefRenderer {
             ctx.restoreGState()
 
         case .huggedInPaws:
-            let iconSize = max(25.0, spriteRect.width * 0.34)
+            let isWideChip = visual.iconAspectRatio > 1.15
+            let iconH = max(isWideChip ? 21.0 : 25.0, spriteRect.width * (isWideChip ? 0.26 : 0.34))
+            let iconW = min(spriteRect.width * 0.66, iconH * max(0.85, visual.iconAspectRatio))
             let belly = anatomy.point(in: spriteRect, uv: anatomy.hugBellyUV, facingRight: visual.facingRight)
             let sway = CGFloat(sin(visual.bobPhase * 3.0)) * 4.0
             let iconRect = CGRect(
-                x: belly.x - iconSize * 0.5,
-                y: belly.y - iconSize * 0.5,
-                width: iconSize,
-                height: iconSize
+                x: belly.x - iconW * 0.5,
+                y: belly.y - iconH * 0.5,
+                width: iconW,
+                height: iconH
             )
             ctx.saveGState()
             ctx.translateBy(x: belly.x, y: belly.y)
@@ -386,8 +393,8 @@ public enum PropellerAndMischiefRenderer {
             ctx.restoreGState()
 
             // Two cute cel-shaded paw mittens overlapping the left & right rims of the icon so the pup is hugging it!
-            let pawW = iconSize * 0.28
-            let pawH = iconSize * 0.22
+            let pawW = iconH * 0.28
+            let pawH = iconH * 0.22
             let leftPaw = CGRect(x: iconRect.minX - pawW * 0.32, y: iconRect.midY - pawH * 0.3, width: pawW, height: pawH)
             let rightPaw = CGRect(x: iconRect.maxX - pawW * 0.68, y: iconRect.midY - pawH * 0.3, width: pawW, height: pawH)
             for pRect in [leftPaw, rightPaw] {
@@ -404,16 +411,19 @@ public enum PropellerAndMischiefRenderer {
             ctx.restoreGState()
 
         case .inMouth:
-            let iconSize = max(25.0, spriteRect.width * 0.34)
+            let isWideChip = visual.iconAspectRatio > 1.15
+            let iconH = max(isWideChip ? 21.0 : 25.0, spriteRect.width * (isWideChip ? 0.26 : 0.34))
+            let iconW = min(spriteRect.width * 0.68, iconH * max(0.85, visual.iconAspectRatio))
             let mouthPt = anatomy.point(in: spriteRect, uv: anatomy.mouthUV, facingRight: visual.facingRight)
-            let swingDeg = (visual.facingRight ? -21.0 : 21.0) + CGFloat(sin(visual.bobPhase * 5.2)) * 5.5
+            let swingDeg = (visual.facingRight ? (isWideChip ? -14.0 : -21.0) : (isWideChip ? 14.0 : 21.0))
+                + CGFloat(sin(visual.bobPhase * 5.2)) * 4.8
 
-            // Anchor the TOP-INNER corner of the icon right inside `mouthPt` so it dangles naturally from the jaws!
+            // Anchor the TOP-INNER corner of the icon/chip right inside `mouthPt` so it dangles naturally from the jaws!
             let iconRect = CGRect(
-                x: visual.facingRight ? (mouthPt.x - iconSize * 0.14) : (mouthPt.x - iconSize * 0.86),
-                y: mouthPt.y - iconSize * 0.84,
-                width: iconSize,
-                height: iconSize
+                x: visual.facingRight ? (mouthPt.x - iconW * 0.12) : (mouthPt.x - iconW * 0.88),
+                y: mouthPt.y - iconH * 0.82,
+                width: iconW,
+                height: iconH
             )
 
             ctx.saveGState()
@@ -426,10 +436,10 @@ public enum PropellerAndMischiefRenderer {
             let fullClip = CGMutablePath()
             fullClip.addRect(iconRect.insetBy(dx: -40, dy: -40))
             let muzzleNotch = CGRect(
-                x: mouthPt.x - (visual.facingRight ? iconSize * 0.24 : iconSize * 0.06),
-                y: mouthPt.y - iconSize * 0.08,
-                width: iconSize * 0.30,
-                height: iconSize * 0.26
+                x: mouthPt.x - (visual.facingRight ? iconH * 0.24 : iconH * 0.06),
+                y: mouthPt.y - iconH * 0.08,
+                width: iconH * 0.30,
+                height: iconH * 0.26
             )
             fullClip.addEllipse(in: muzzleNotch)
             ctx.addPath(fullClip)

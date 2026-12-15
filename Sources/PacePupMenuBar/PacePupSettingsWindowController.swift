@@ -13,15 +13,15 @@ public enum PacePupSettingsSection: String, CaseIterable, Identifiable {
 
     public var titleKo: String {
         switch self {
-        case .general: return "일반"
-        case .characters: return "캐릭터"
+        case .general: return "바탕화면"
+        case .characters: return "캐릭터·동작"
         case .menuBar: return "메뉴 막대"
         }
     }
 
     public var symbolName: String {
         switch self {
-        case .general: return "gearshape"
+        case .general: return "macwindow"
         case .characters: return "pawprint"
         case .menuBar: return "menubar.rectangle"
         }
@@ -40,6 +40,295 @@ public final class SettingsTabSelectionModel {
         self.selected = selected
     }
 }
+
+// MARK: - Tab 1: 바탕화면 (Desktop Display, Size & Spaces)
+
+private struct DesktopGeneralSettingsTab: View {
+    let coordinator: PacePupCoordinator
+
+    var body: some View {
+        let prefs = coordinator.preferences
+
+        Form {
+            Section("바탕화면 표시") {
+                Toggle(
+                    "바탕화면에 캐릭터 표시",
+                    isOn: Binding(
+                        get: { prefs.desktopEnabled },
+                        set: { coordinator.setDesktopEnabled($0) }
+                    )
+                )
+
+                Picker(
+                    "캐릭터 크기",
+                    selection: Binding(
+                        get: { Self.quantizedScale(prefs.pupScale) },
+                        set: { coordinator.setPupScale($0) }
+                    )
+                ) {
+                    Text("작게").tag(0.8)
+                    Text("보통").tag(1.0)
+                    Text("크게").tag(1.25)
+                }
+                .pickerStyle(.segmented)
+                .disabled(!prefs.desktopEnabled)
+
+                Toggle(
+                    "마우스 클릭 통과 (뒤쪽 앱 바로 클릭)",
+                    isOn: Binding(
+                        get: { prefs.clickThroughEnabled },
+                        set: { coordinator.setClickThrough($0) }
+                    )
+                )
+                .disabled(!prefs.desktopEnabled)
+            }
+
+            Section("데스크톱 및 시스템") {
+                Toggle(
+                    "모든 데스크톱(Spaces) 따라오기",
+                    isOn: Binding(
+                        get: { prefs.followsAllDesktopSpaces },
+                        set: { coordinator.setFollowsAllSpaces($0) }
+                    )
+                )
+                .disabled(!prefs.desktopEnabled)
+
+                Toggle(
+                    "전체 화면 앱 위에도 표시",
+                    isOn: Binding(
+                        get: { prefs.followsFullScreenApps },
+                        set: { coordinator.setFollowsFullScreen($0) }
+                    )
+                )
+                .disabled(!prefs.desktopEnabled)
+
+                Toggle(
+                    "Mac 로그인 시 자동 실행",
+                    isOn: Binding(
+                        get: { coordinator.launchAtLoginEnabled },
+                        set: { coordinator.setLaunchAtLogin($0) }
+                    )
+                )
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private static func quantizedScale(_ raw: Double) -> Double {
+        if raw < 0.9 { return 0.8 }
+        if raw > 1.12 { return 1.25 }
+        return 1.0
+    }
+}
+
+// MARK: - Tab 2: 캐릭터·동작 (Character Roster, Editor Text Perching & Non-Destructive Mischief)
+
+private struct CharacterRosterSettingsRow: View {
+    let pack: LoadedCharacterPack
+    let isPrimary: Bool
+    let isOnDesktop: Bool
+    let onSelectPrimary: () -> Void
+    let onToggleDesktop: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(decorative: pack.previewImage, scale: 2.0)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 34, height: 34)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(pack.manifest.displayName())
+                    .font(.body.weight(isPrimary ? .semibold : .regular))
+                Text(pack.manifest.displayTagline())
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            if isPrimary {
+                Text("메뉴바 대표")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+            } else {
+                Button("메뉴바로 설정", action: onSelectPrimary)
+                    .controlSize(.small)
+            }
+
+            Toggle(
+                "",
+                isOn: Binding(
+                    get: { isOnDesktop },
+                    set: { _ in onToggleDesktop() }
+                )
+            )
+            .labelsHidden()
+            .help("바탕화면에 표시")
+        }
+    }
+}
+
+private struct CharactersAndBehaviorSettingsTab: View {
+    let coordinator: PacePupCoordinator
+
+    var body: some View {
+        let prefs = coordinator.preferences
+        let activeDesktopSet = Set(prefs.activeDesktopCharacterIDs)
+        let needsAXPermission = (prefs.textLinePerchingEnabled || prefs.textSnatchMischiefEnabled)
+            && !coordinator.isAccessibilityTrusted
+
+        Form {
+            Section("친구들") {
+                ForEach(coordinator.availablePacks) { pack in
+                    CharacterRosterSettingsRow(
+                        pack: pack,
+                        isPrimary: prefs.primaryCharacterID == pack.id,
+                        isOnDesktop: activeDesktopSet.contains(pack.id),
+                        onSelectPrimary: { coordinator.selectPrimaryCharacter(pack.id) },
+                        onToggleDesktop: { coordinator.toggleDesktopCharacter(pack.id) }
+                    )
+                }
+            }
+
+            Section("입력창 상호작용 (Xcode·메모·텍스트 입력창)") {
+                Toggle(
+                    "입력창 텍스트 줄 위에 착지",
+                    isOn: Binding(
+                        get: { prefs.textLinePerchingEnabled },
+                        set: { coordinator.setTextLinePerchingEnabled($0) }
+                    )
+                )
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(
+                        "입력된 텍스트 단어 빼먹기 장난",
+                        isOn: Binding(
+                            get: { prefs.textSnatchMischiefEnabled },
+                            set: { coordinator.setTextSnatchMischiefEnabled($0) }
+                        )
+                    )
+                    Text("실제 텍스트는 절대 수정하지 않고 시각적으로만 단어 조각을 물고 다니다 키 입력·스크롤 시 즉시 복구합니다.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if needsAXPermission {
+                    HStack {
+                        Label("손쉬운 사용 권한이 허용되어야 입력창 텍스트 위치를 인식합니다.", systemImage: "hand.raised")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("권한 허용…") {
+                            coordinator.requestAccessibilityPermissionPrompt()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            Section("바탕화면 자율 동작") {
+                Toggle(
+                    "Dock·바탕화면 아이콘 장난 및 프로펠러 비행",
+                    isOn: Binding(
+                        get: { prefs.playfulAnticsEnabled },
+                        set: { coordinator.setPlayfulAnticsEnabled($0) }
+                    )
+                )
+
+                Toggle(
+                    "시스템 부하가 높을 때 달리기 속도 늦추기",
+                    isOn: Binding(
+                        get: { prefs.invertRunnerSpeedUnderLoad },
+                        set: { coordinator.setInvertRunnerSpeedUnderLoad($0) }
+                    )
+                )
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+// MARK: - Tab 3: 메뉴 막대 (Status Bar Runner, Refresh Rate & Metrics)
+
+private struct MenuBarDisplaySettingsTab: View {
+    let coordinator: PacePupCoordinator
+
+    var body: some View {
+        let menuCfg = coordinator.preferences.menuBar
+
+        Form {
+            Section("상단 메뉴 막대 러너") {
+                Picker(
+                    "아이콘 스타일",
+                    selection: Binding(
+                        get: { menuCfg.runnerStyle },
+                        set: { style in coordinator.updateMenuBarConfig { $0.runnerStyle = style } }
+                    )
+                ) {
+                    ForEach(MenuBarRunnerStyle.allCases) { style in
+                        Text(style.titleKo).tag(style)
+                    }
+                }
+
+                Picker(
+                    "수치 갱신 주기",
+                    selection: Binding(
+                        get: { menuCfg.updateIntervalSeconds },
+                        set: { val in coordinator.updateMenuBarConfig { $0.updateIntervalSeconds = val } }
+                    )
+                ) {
+                    Text("0.5초").tag(0.5)
+                    Text("1초").tag(1.0)
+                    Text("3초").tag(3.0)
+                    Text("5초").tag(5.0)
+                }
+            }
+
+            Section("메뉴 막대에 함께 표시할 수치") {
+                Toggle(
+                    "CPU 사용률",
+                    isOn: Binding(
+                        get: { menuCfg.showsCPU },
+                        set: { v in coordinator.updateMenuBarConfig { $0.showsCPU = v } }
+                    )
+                )
+                Toggle(
+                    "메모리 사용률",
+                    isOn: Binding(
+                        get: { menuCfg.showsMemory },
+                        set: { v in coordinator.updateMenuBarConfig { $0.showsMemory = v } }
+                    )
+                )
+                Toggle(
+                    "네트워크 속도",
+                    isOn: Binding(
+                        get: { menuCfg.showsNetwork },
+                        set: { v in coordinator.updateMenuBarConfig { $0.showsNetwork = v } }
+                    )
+                )
+                Toggle(
+                    "저장공간 사용률",
+                    isOn: Binding(
+                        get: { menuCfg.showsStorage },
+                        set: { v in coordinator.updateMenuBarConfig { $0.showsStorage = v } }
+                    )
+                )
+                Toggle(
+                    "배터리 잔량",
+                    isOn: Binding(
+                        get: { menuCfg.showsBattery },
+                        set: { v in coordinator.updateMenuBarConfig { $0.showsBattery = v } }
+                    )
+                )
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+// MARK: - Root Preferences View & Native macOS Toolbar Window Controller
 
 public struct PacePupSettingsView: View {
     @Bindable var coordinator: PacePupCoordinator
@@ -71,7 +360,7 @@ public struct PacePupSettingsView: View {
                                 Text(tab.titleKo)
                                     .font(.system(size: 11, weight: .medium))
                             }
-                            .frame(width: 68, height: 44)
+                            .frame(width: 76, height: 44)
                             .background(
                                 RoundedRectangle(cornerRadius: 8)
                                     .fill(active ? Color.primary.opacity(0.10) : Color.clear)
@@ -86,256 +375,17 @@ public struct PacePupSettingsView: View {
                 Divider()
             }
 
-            Group {
-                switch tabModel.selected {
-                case .general:
-                    generalTab
-                case .characters:
-                    charactersTab
-                case .menuBar:
-                    menuBarTab
-                }
+            switch tabModel.selected {
+            case .general:
+                DesktopGeneralSettingsTab(coordinator: coordinator)
+            case .characters:
+                CharactersAndBehaviorSettingsTab(coordinator: coordinator)
+            case .menuBar:
+                MenuBarDisplaySettingsTab(coordinator: coordinator)
             }
         }
         .frame(width: 460)
         .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private var generalTab: some View {
-        Form {
-            Section("실행 및 모니터링") {
-                Toggle(
-                    "Mac 로그인 시 자동 실행",
-                    isOn: Binding(
-                        get: { coordinator.launchAtLoginEnabled },
-                        set: { coordinator.setLaunchAtLogin($0) }
-                    )
-                )
-
-                Picker(
-                    "갱신 주기",
-                    selection: Binding(
-                        get: { coordinator.preferences.menuBar.updateIntervalSeconds },
-                        set: { val in coordinator.updateMenuBarConfig { $0.updateIntervalSeconds = val } }
-                    )
-                ) {
-                    Text("0.5초").tag(0.5)
-                    Text("1초").tag(1.0)
-                    Text("3초").tag(3.0)
-                    Text("5초").tag(5.0)
-                }
-            }
-
-            Section("바탕화면 캐릭터") {
-                Toggle(
-                    "바탕화면에 캐릭터 표시",
-                    isOn: Binding(
-                        get: { coordinator.preferences.desktopEnabled },
-                        set: { coordinator.setDesktopEnabled($0) }
-                    )
-                )
-
-                Toggle(
-                    "모든 데스크톱(Spaces)에서 유지",
-                    isOn: Binding(
-                        get: { coordinator.preferences.followsAllDesktopSpaces },
-                        set: { coordinator.setFollowsAllSpaces($0) }
-                    )
-                )
-                .disabled(!coordinator.preferences.desktopEnabled)
-
-                Toggle(
-                    "전체 화면 앱 위에도 표시",
-                    isOn: Binding(
-                        get: { coordinator.preferences.followsFullScreenApps },
-                        set: { coordinator.setFollowsFullScreen($0) }
-                    )
-                )
-                .disabled(!coordinator.preferences.desktopEnabled)
-
-                Toggle(
-                    "마우스 클릭 통과",
-                    isOn: Binding(
-                        get: { coordinator.preferences.clickThroughEnabled },
-                        set: { coordinator.setClickThrough($0) }
-                    )
-                )
-                .disabled(!coordinator.preferences.desktopEnabled)
-
-                Picker(
-                    "크기",
-                    selection: Binding(
-                        get: { quantizedScale(coordinator.preferences.pupScale) },
-                        set: { coordinator.setPupScale($0) }
-                    )
-                ) {
-                    Text("작게").tag(0.8)
-                    Text("보통").tag(1.0)
-                    Text("크게").tag(1.25)
-                }
-                .pickerStyle(.segmented)
-                .disabled(!coordinator.preferences.desktopEnabled)
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    private var charactersTab: some View {
-        Form {
-            Section("캐릭터 선택") {
-                ForEach(coordinator.availablePacks) { pack in
-                    let isPrimary = coordinator.preferences.primaryCharacterID == pack.id
-                    let isOnDesktop = coordinator.preferences.activeDesktopCharacterIDs.contains(pack.id)
-
-                    HStack(spacing: 12) {
-                        Image(decorative: pack.previewImage, scale: 2.0)
-                            .resizable()
-                            .interpolation(.high)
-                            .scaledToFit()
-                            .frame(width: 34, height: 34)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(pack.manifest.displayName())
-                                .font(.body.weight(isPrimary ? .semibold : .regular))
-                            Text(pack.manifest.displayTagline())
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        Spacer()
-
-                        if isPrimary {
-                            Text("대표")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Button("대표로 설정") {
-                                coordinator.selectPrimaryCharacter(pack.id)
-                            }
-                            .controlSize(.small)
-                        }
-
-                        Toggle(
-                            "",
-                            isOn: Binding(
-                                get: { isOnDesktop },
-                                set: { _ in coordinator.toggleDesktopCharacter(pack.id) }
-                            )
-                        )
-                        .labelsHidden()
-                        .help("바탕화면에 함께 표시")
-                    }
-                }
-            }
-
-            Section("동작") {
-                Toggle(
-                    "Dock 파기·아이콘 빼먹기·프로펠러 비행",
-                    isOn: Binding(
-                        get: { coordinator.preferences.playfulAnticsEnabled },
-                        set: { coordinator.setPlayfulAnticsEnabled($0) }
-                    )
-                )
-
-                Toggle(
-                    "부하가 높을 때 달리기 속도 늦추기",
-                    isOn: Binding(
-                        get: { coordinator.preferences.invertRunnerSpeedUnderLoad },
-                        set: { coordinator.setInvertRunnerSpeedUnderLoad($0) }
-                    )
-                )
-
-                HStack {
-                    Button("위에서 낙하산 강하") {
-                        coordinator.parachuteDropAll()
-                    }
-                    Button("프로펠러 비행") {
-                        coordinator.triggerPropellerFlight()
-                    }
-                    Button("Dock 장난") {
-                        coordinator.triggerDockPluck()
-                    }
-                    Spacer()
-                    Button("아이콘 돌려놓기") {
-                        coordinator.returnAllLoot()
-                    }
-                }
-
-                HStack {
-                    Button("랜덤 한 마리 더") {
-                        coordinator.spawnExtraFriend(characterID: nil)
-                    }
-                    Spacer()
-                    Button("팩 다시 읽기") {
-                        coordinator.reloadCharacterPacks()
-                    }
-                }
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    private var menuBarTab: some View {
-        Form {
-            Section("러너 아이콘") {
-                Picker(
-                    "아이콘 스타일",
-                    selection: Binding(
-                        get: { coordinator.preferences.menuBar.runnerStyle },
-                        set: { style in coordinator.updateMenuBarConfig { $0.runnerStyle = style } }
-                    )
-                ) {
-                    ForEach(MenuBarRunnerStyle.allCases) { style in
-                        Text(style.titleKo).tag(style)
-                    }
-                }
-            }
-
-            Section("메뉴 막대에 함께 표시할 수치") {
-                Toggle(
-                    "CPU 사용률",
-                    isOn: Binding(
-                        get: { coordinator.preferences.menuBar.showsCPU },
-                        set: { v in coordinator.updateMenuBarConfig { $0.showsCPU = v } }
-                    )
-                )
-                Toggle(
-                    "메모리 사용률",
-                    isOn: Binding(
-                        get: { coordinator.preferences.menuBar.showsMemory },
-                        set: { v in coordinator.updateMenuBarConfig { $0.showsMemory = v } }
-                    )
-                )
-                Toggle(
-                    "네트워크 속도",
-                    isOn: Binding(
-                        get: { coordinator.preferences.menuBar.showsNetwork },
-                        set: { v in coordinator.updateMenuBarConfig { $0.showsNetwork = v } }
-                    )
-                )
-                Toggle(
-                    "저장공간 사용률",
-                    isOn: Binding(
-                        get: { coordinator.preferences.menuBar.showsStorage },
-                        set: { v in coordinator.updateMenuBarConfig { $0.showsStorage = v } }
-                    )
-                )
-                Toggle(
-                    "배터리 잔량",
-                    isOn: Binding(
-                        get: { coordinator.preferences.menuBar.showsBattery },
-                        set: { v in coordinator.updateMenuBarConfig { $0.showsBattery = v } }
-                    )
-                )
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    private func quantizedScale(_ raw: Double) -> Double {
-        if raw < 0.9 { return 0.8 }
-        if raw > 1.12 { return 1.25 }
-        return 1.0
     }
 }
 
@@ -391,7 +441,7 @@ public final class PacePupSettingsWindowController: NSObject, NSWindowDelegate, 
         NSApp.setActivationPolicy(.accessory)
     }
 
-    // MARK: - NSToolbarDelegate (Native macOS Preferences Toolbar)
+    // MARK: - NSToolbarDelegate
 
     public func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         PacePupSettingsSection.allCases.map(\.toolbarIdentifier)

@@ -7,6 +7,7 @@ public enum PupLootKind: String, Codable, Sendable, Equatable {
     case dockApp
     case realDesktopFile
     case dugTreasure
+    case textToken
 }
 
 public struct CarriedLootItem: Sendable, Equatable, Identifiable {
@@ -14,35 +15,41 @@ public struct CarriedLootItem: Sendable, Equatable, Identifiable {
     public var kind: PupLootKind
     public var title: String
     public var iconImage: CGImage
+    public var iconAspectRatio: CGFloat
     public var showsFinderLabelPill: Bool
     public var preferredGrip: CarryGripStyle
     public var dockReturnAnchor: CGPoint?
     public var realDesktopFilePath: String?
     public var realDesktopFileName: String?
     public var pluckedDockAppPath: String?
+    public var pluckedTextTokenID: String?
 
     public init(
         id: UUID = UUID(),
         kind: PupLootKind,
         title: String,
         iconImage: CGImage,
+        iconAspectRatio: CGFloat = 1.0,
         showsFinderLabelPill: Bool,
         preferredGrip: CarryGripStyle = .inMouth,
         dockReturnAnchor: CGPoint? = nil,
         realDesktopFilePath: String? = nil,
         realDesktopFileName: String? = nil,
-        pluckedDockAppPath: String? = nil
+        pluckedDockAppPath: String? = nil,
+        pluckedTextTokenID: String? = nil
     ) {
         self.id = id
         self.kind = kind
         self.title = title
         self.iconImage = iconImage
+        self.iconAspectRatio = max(0.8, min(2.6, iconAspectRatio))
         self.showsFinderLabelPill = showsFinderLabelPill
         self.preferredGrip = preferredGrip
         self.dockReturnAnchor = dockReturnAnchor
         self.realDesktopFilePath = realDesktopFilePath
         self.realDesktopFileName = realDesktopFileName
         self.pluckedDockAppPath = pluckedDockAppPath
+        self.pluckedTextTokenID = pluckedTextTokenID
     }
 
     public static func == (lhs: CarriedLootItem, rhs: CarriedLootItem) -> Bool {
@@ -181,6 +188,21 @@ public final class DockAndDesktopLootCatalog {
             showsFinderLabelPill: false,
             preferredGrip: kindIdx == 0 ? .inMouth : .onBack,
             dockReturnAnchor: dockReturnAnchor
+        )
+    }
+
+    /// Creates a crisp, non-destructive code-token chip carrying the exact syntax-highlighted word plucked from an editor line!
+    public func makeTextTokenLoot(from token: PluckableTextToken) -> CarriedLootItem {
+        let rendered = Self.drawPluckedTextTokenChip(token: token)
+        return CarriedLootItem(
+            kind: .textToken,
+            title: token.text,
+            iconImage: rendered.image,
+            iconAspectRatio: rendered.aspectRatio,
+            showsFinderLabelPill: false,
+            preferredGrip: .inMouth,
+            dockReturnAnchor: CGPoint(x: token.appKitFrame.midX, y: token.appKitFrame.midY),
+            pluckedTextTokenID: token.id
         )
     }
 
@@ -422,5 +444,81 @@ public final class DockAndDesktopLootCatalog {
         }
 
         return ctx.makeImage()!
+    }
+
+    private static func drawPluckedTextTokenChip(token: PluckableTextToken) -> (image: CGImage, aspectRatio: CGFloat) {
+        let displayWord = token.text.count > 14 ? String(token.text.prefix(13)) + "…" : token.text
+        let font = NSFont(name: token.fontName, size: 22.0)
+            ?? NSFont.monospacedSystemFont(ofSize: 22.0, weight: .semibold)
+        let fgNSColor = NSColor(
+            srgbRed: token.foregroundColor.r,
+            green: token.foregroundColor.g,
+            blue: token.foregroundColor.b,
+            alpha: 1.0
+        )
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: fgNSColor
+        ]
+        let nsStr = displayWord as NSString
+        let textSize = nsStr.size(withAttributes: attrs)
+
+        let canvasH = 54
+        let rawW = Int(ceil(textSize.width)) + 30
+        let canvasW = min(144, max(68, rawW))
+        let aspect = CGFloat(canvasW) / CGFloat(canvasH)
+
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = CGContext(
+            data: nil,
+            width: canvasW,
+            height: canvasH,
+            bitsPerComponent: 8,
+            bytesPerRow: canvasW * 4,
+            space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.interpolationQuality = .high
+
+        let cardRect = CGRect(x: 3, y: 4, width: CGFloat(canvasW - 6), height: CGFloat(canvasH - 8))
+        let cardPath = CGPath(roundedRect: cardRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
+
+        let bg = token.isDarkEditor
+            ? RGBAColor(
+                r: min(1.0, token.editorBackgroundColor.r + 0.05),
+                g: min(1.0, token.editorBackgroundColor.g + 0.05),
+                b: min(1.0, token.editorBackgroundColor.b + 0.07),
+                a: 0.98
+            )
+            : RGBAColor(hex: "#FFFDF9", alpha: 0.98)
+        let borderColor = token.isDarkEditor
+            ? RGBAColor(hex: "#CBD5E1").cgColor
+            : RGBAColor(hex: "#3B2820").cgColor
+
+        ctx.addPath(cardPath)
+        ctx.setFillColor(bg.cgColor)
+        ctx.fillPath()
+
+        // Left syntax-color stripe inside the code chip
+        ctx.saveGState()
+        ctx.addPath(cardPath)
+        ctx.clip()
+        ctx.setFillColor(token.foregroundColor.cgColor)
+        ctx.fill(CGRect(x: cardRect.minX, y: cardRect.minY, width: 5.5, height: cardRect.height))
+        ctx.restoreGState()
+
+        ctx.addPath(cardPath)
+        ctx.setStrokeColor(borderColor)
+        ctx.setLineWidth(3.2)
+        ctx.strokePath()
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        let drawX = max(cardRect.minX + 10, cardRect.midX - textSize.width * 0.5 + 2)
+        let drawY = cardRect.midY - textSize.height * 0.5
+        nsStr.draw(at: NSPoint(x: drawX, y: drawY), withAttributes: attrs)
+        NSGraphicsContext.restoreGraphicsState()
+
+        return (ctx.makeImage()!, aspect)
     }
 }

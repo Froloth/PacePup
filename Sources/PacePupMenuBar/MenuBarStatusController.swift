@@ -284,138 +284,52 @@ public final class MenuBarStatusController: NSObject {
         return img
     }
 
+    /// Flat, 1-depth context menu (zero nested submenus!) for right-clicking a character or the menu bar icon.
     private func buildAppKitMenu(clickedInstanceID: String?) -> NSMenu {
         let menu = NSMenu()
+        let prefs = coordinator.preferences
 
-        // 1. Primary Runner selection
-        let primaryMenu = NSMenu()
-        for pack in coordinator.availablePacks {
-            let item = NSMenuItem(
-                title: pack.manifest.displayName(),
-                action: #selector(handleSelectPrimaryCharacter(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.representedObject = pack.id
-            item.state = (coordinator.preferences.primaryCharacterID == pack.id) ? .on : .off
-            item.image = menuThumbnail(for: pack)
-            primaryMenu.addItem(item)
-        }
-        let primaryRoot = NSMenuItem(title: "대표 러너 캐릭터", action: nil, keyEquivalent: "")
-        primaryRoot.submenu = primaryMenu
-        menu.addItem(primaryRoot)
-
-        // 2. Toggle desktop presence per character (like CrawlFriends tray menu!)
-        let activeDesktopSet = Set(coordinator.preferences.activeDesktopCharacterIDs)
-        let toggleMenu = NSMenu()
-        for pack in coordinator.availablePacks {
-            let item = NSMenuItem(
-                title: pack.manifest.displayName(),
-                action: #selector(handleToggleDesktopCharacter(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.representedObject = pack.id
-            item.state = activeDesktopSet.contains(pack.id) ? .on : .off
-            item.image = menuThumbnail(for: pack)
-            toggleMenu.addItem(item)
-        }
-        let toggleRoot = NSMenuItem(title: "바탕화면 친구들 켜기/끄기", action: nil, keyEquivalent: "")
-        toggleRoot.submenu = toggleMenu
-        menu.addItem(toggleRoot)
-
-        // 3. Spawn extra friend ("한 마리 더 부르기", up to 16!)
-        let spawnMenu = NSMenu()
-        for pack in coordinator.availablePacks {
-            let item = NSMenuItem(
-                title: "\(pack.manifest.displayName()) 한 마리 더",
-                action: #selector(handleSpawnExtraFriend(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.representedObject = pack.id
-            item.image = menuThumbnail(for: pack)
-            spawnMenu.addItem(item)
-        }
-        spawnMenu.addItem(.separator())
-        let randomSpawn = NSMenuItem(title: "랜덤으로 한 마리 더", action: #selector(handleSpawnRandomFriend), keyEquivalent: "")
-        randomSpawn.target = self
-        spawnMenu.addItem(randomSpawn)
-
-        let spawnRoot = NSMenuItem(title: "한 마리 더 부르기", action: nil, keyEquivalent: "")
-        spawnRoot.submenu = spawnMenu
-        menu.addItem(spawnRoot)
-
-        // 4. Parachute drop all!
         let parachuteItem = NSMenuItem(
-            title: "위에서 낙하산 타고 내려오기",
+            title: "낙하산 강하",
             action: #selector(handleParachuteDropAll),
             keyEquivalent: ""
         )
         parachuteItem.target = self
         menu.addItem(parachuteItem)
 
-        // 4.5 Playful Content & Propeller Mischief Submenu
-        let anticsMenu = NSMenu()
-
         let propItem = NSMenuItem(
-            title: "프로펠러 달고 공중 비행 (+아이콘 낚아채기)",
+            title: "프로펠러 비행",
             action: #selector(handleTriggerPropeller(_:)),
             keyEquivalent: ""
         )
         propItem.target = self
         propItem.representedObject = clickedInstanceID
-        anticsMenu.addItem(propItem)
+        menu.addItem(propItem)
 
-        let digItem = NSMenuItem(
-            title: "Dock 아이콘 파기",
-            action: #selector(handleTriggerDockDig(_:)),
+        let wordSnatchItem = NSMenuItem(
+            title: "입력창 단어 빼먹기",
+            action: #selector(handleTriggerTextTokenSnatch(_:)),
             keyEquivalent: ""
         )
-        digItem.target = self
-        digItem.representedObject = clickedInstanceID
-        anticsMenu.addItem(digItem)
+        wordSnatchItem.target = self
+        wordSnatchItem.representedObject = clickedInstanceID
+        menu.addItem(wordSnatchItem)
 
-        let pluckItem = NSMenuItem(
-            title: "Dock 아이콘 빼먹기",
-            action: #selector(handleTriggerDockPluck(_:)),
+        let spawnItem = NSMenuItem(
+            title: "랜덤 친구 한 마리 더",
+            action: #selector(handleSpawnRandomFriend),
             keyEquivalent: ""
         )
-        pluckItem.target = self
-        pluckItem.representedObject = clickedInstanceID
-        anticsMenu.addItem(pluckItem)
-
-        let carryItem = NSMenuItem(
-            title: "바탕화면 아이콘 물고 다니기",
-            action: #selector(handleTriggerCarryDesktopIcon(_:)),
-            keyEquivalent: ""
-        )
-        carryItem.target = self
-        carryItem.representedObject = clickedInstanceID
-        anticsMenu.addItem(carryItem)
-
-        anticsMenu.addItem(.separator())
+        spawnItem.target = self
+        menu.addItem(spawnItem)
 
         let returnLootItem = NSMenuItem(
-            title: "꺼낸 아이콘 모두 돌려놓기",
+            title: "아이콘·단어 모두 돌려놓기",
             action: #selector(handleReturnAllLoot),
             keyEquivalent: ""
         )
         returnLootItem.target = self
-        anticsMenu.addItem(returnLootItem)
-
-        let autoAnticsItem = NSMenuItem(
-            title: "자율 장난 컨텐츠 켜기",
-            action: #selector(handleTogglePlayfulAntics),
-            keyEquivalent: ""
-        )
-        autoAnticsItem.target = self
-        autoAnticsItem.state = coordinator.preferences.playfulAnticsEnabled ? .on : .off
-        anticsMenu.addItem(autoAnticsItem)
-
-        let anticsRoot = NSMenuItem(title: "장난 및 비행 시키기", action: nil, keyEquivalent: "")
-        anticsRoot.submenu = anticsMenu
-        menu.addItem(anticsRoot)
+        menu.addItem(returnLootItem)
 
         if let instID = clickedInstanceID, coordinator.desktopStage.liveInstanceCount > 1 {
             let dismissItem = NSMenuItem(
@@ -436,7 +350,7 @@ public final class MenuBarStatusController: NSObject {
             keyEquivalent: ""
         )
         showDesktopItem.target = self
-        showDesktopItem.state = coordinator.preferences.desktopEnabled ? .on : .off
+        showDesktopItem.state = prefs.desktopEnabled ? .on : .off
         menu.addItem(showDesktopItem)
 
         let clickThroughItem = NSMenuItem(
@@ -445,24 +359,41 @@ public final class MenuBarStatusController: NSObject {
             keyEquivalent: ""
         )
         clickThroughItem.target = self
-        clickThroughItem.state = coordinator.preferences.clickThroughEnabled ? .on : .off
+        clickThroughItem.state = prefs.clickThroughEnabled ? .on : .off
         menu.addItem(clickThroughItem)
+
+        let textPerchItem = NSMenuItem(
+            title: "입력창 텍스트 줄 착지",
+            action: #selector(handleToggleTextLinePerching),
+            keyEquivalent: ""
+        )
+        textPerchItem.target = self
+        textPerchItem.state = prefs.textLinePerchingEnabled ? .on : .off
+        menu.addItem(textPerchItem)
+
+        let textSnatchToggleItem = NSMenuItem(
+            title: "입력된 텍스트 단어 빼먹기",
+            action: #selector(handleToggleTextSnatchMischief),
+            keyEquivalent: ""
+        )
+        textSnatchToggleItem.target = self
+        textSnatchToggleItem.state = prefs.textSnatchMischiefEnabled ? .on : .off
+        menu.addItem(textSnatchToggleItem)
+
+        let autoAnticsItem = NSMenuItem(
+            title: "Dock·아이콘 자율 장난",
+            action: #selector(handleTogglePlayfulAntics),
+            keyEquivalent: ""
+        )
+        autoAnticsItem.target = self
+        autoAnticsItem.state = prefs.playfulAnticsEnabled ? .on : .off
+        menu.addItem(autoAnticsItem)
 
         menu.addItem(.separator())
 
         let settingsItem = NSMenuItem(title: "설정…", action: #selector(handleOpenSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
-
-        let activityItem = NSMenuItem(
-            title: "활성 상태 보기 열기",
-            action: #selector(handleOpenActivityMonitor),
-            keyEquivalent: ""
-        )
-        activityItem.target = self
-        menu.addItem(activityItem)
-
-        menu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "PacePup 종료", action: #selector(handleQuit), keyEquivalent: "q")
         quitItem.target = self
@@ -533,6 +464,18 @@ public final class MenuBarStatusController: NSObject {
 
     @objc private func handleToggleClickThrough() {
         coordinator.setClickThrough(!coordinator.preferences.clickThroughEnabled)
+    }
+
+    @objc private func handleToggleTextLinePerching() {
+        coordinator.setTextLinePerchingEnabled(!coordinator.preferences.textLinePerchingEnabled)
+    }
+
+    @objc private func handleToggleTextSnatchMischief() {
+        coordinator.setTextSnatchMischiefEnabled(!coordinator.preferences.textSnatchMischiefEnabled)
+    }
+
+    @objc private func handleTriggerTextTokenSnatch(_ sender: NSMenuItem) {
+        coordinator.triggerTextTokenSnatch(instanceID: sender.representedObject as? String)
     }
 
     @objc private func handleOpenSettings() {

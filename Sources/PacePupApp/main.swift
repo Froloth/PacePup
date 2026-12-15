@@ -80,6 +80,11 @@ final class PacePupAppDelegate: NSObject, NSApplicationDelegate {
                 statusController?.showDashboardPopover()
             }
         }
+
+        if (coordinator.preferences.textLinePerchingEnabled || coordinator.preferences.textSnatchMischiefEnabled)
+            && !coordinator.isAccessibilityTrusted {
+            DesktopTextLineScanner.requestAccessibilityPermissionPrompt()
+        }
     }
 
     private func runSpacesVerificationAndExit(coordinator: PacePupCoordinator) {

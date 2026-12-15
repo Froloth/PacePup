@@ -41,12 +41,15 @@ private final class DroppedLootCanvasView: NSView {
         ctx.clear(bounds)
         ctx.interpolationQuality = .high
 
-        let iconSize: CGFloat = 36 * scaleProgress
+        let isWideChip = item.iconAspectRatio > 1.15
+        let baseH: CGFloat = isWideChip ? 26 : 36
+        let iconH = baseH * scaleProgress
+        let iconW = min(bounds.width - 4, iconH * max(0.85, item.iconAspectRatio))
         let iconRect = CGRect(
-            x: (bounds.width - iconSize) * 0.5,
-            y: bounds.height - iconSize - 6,
-            width: iconSize,
-            height: iconSize
+            x: (bounds.width - iconW) * 0.5,
+            y: bounds.height - iconH - 6,
+            width: iconW,
+            height: iconH
         )
 
         ctx.saveGState()
@@ -94,6 +97,37 @@ private final class DockEmptySlotGhostView: NSView {
         ctx.setLineWidth(2.0)
         ctx.setLineDash(phase: 0, lengths: [4.5, 3.5])
         ctx.strokePath()
+        ctx.restoreGState()
+    }
+}
+
+@MainActor
+private final class PluckedTextSlotMaskView: NSView {
+    var backgroundFill: RGBAColor = RGBAColor(hex: "#FFFFFF")
+    var strokeTint: RGBAColor = RGBAColor(hex: "#64748B")
+
+    override var isOpaque: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.clear(bounds)
+
+        let outer = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let fillPath = CGPath(roundedRect: outer, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
+        ctx.saveGState()
+        ctx.addPath(fillPath)
+        ctx.setFillColor(backgroundFill.cgColor)
+        ctx.fillPath()
+
+        let dashedRect = outer.insetBy(dx: 1.0, dy: 1.5)
+        if dashedRect.width > 4 && dashedRect.height > 4 {
+            let dashPath = CGPath(roundedRect: dashedRect, cornerWidth: 2.8, cornerHeight: 2.8, transform: nil)
+            ctx.addPath(dashPath)
+            ctx.setStrokeColor(RGBAColor(r: strokeTint.r, g: strokeTint.g, b: strokeTint.b, a: 0.34).cgColor)
+            ctx.setLineWidth(1.1)
+            ctx.setLineDash(phase: 0, lengths: [3.2, 2.4])
+            ctx.strokePath()
+        }
         ctx.restoreGState()
     }
 }
@@ -150,6 +184,7 @@ public final class StashedDesktopLootEntry {
 @MainActor
 public final class DesktopLootStageManager {
     public static let maxStashedItems = 3
+    public static let maxActiveTextMasks = 2
 
     public private(set) var stashedEntries: [StashedDesktopLootEntry] = []
 
@@ -161,9 +196,114 @@ public final class DesktopLootStageManager {
     }
     private var ghostSlots: [GhostSlot] = []
 
+    private struct ActiveTextMaskSlot {
+        let tokenID: String
+        let ownerPID: pid_t
+        let windowID: Int
+        let panel: NSPanel
+        var remainingSafetyTTL: Double
+    }
+    private var textMaskSlots: [ActiveTextMaskSlot] = []
+
     public var onItemFinishedReturning: ((CarriedLootItem) -> Void)?
 
     public init() {}
+
+    public var hasActiveTextMasks: Bool {
+        !textMaskSlots.isEmpty
+    }
+
+    public var activeMaskedTokenIDs: Set<String> {
+        Set(textMaskSlots.map(\.tokenID))
+    }
+
+    /// Places a non-destructive, click-through visual mask over a plucked word in an editor so the word appears
+    /// physically missing without modifying 1 byte of the underlying text buffer!
+    public func showPluckedTextMask(
+        for token: PluckableTextToken,
+        spaceConfig: DesktopSpaceConfiguration
+    ) {
+        removeTextMask(tokenID: token.id)
+        if textMaskSlots.count >= Self.maxActiveTextMasks, let oldest = textMaskSlots.first {
+            oldest.panel.orderOut(nil)
+            textMaskSlots.removeFirst()
+        }
+
+        let maskFrame = token.appKitFrame.insetBy(dx: -1.5, dy: -1.0)
+        let p = NonActivatingOverlayPanel(
+            contentRect: maskFrame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.hidesOnDeactivate = false
+        p.isFloatingPanel = true
+        p.becomesKeyOnlyIfNeeded = true
+        // Sit just below the companion pups so pups walking over the slot render in front of the gap!
+        p.level = NSWindow.Level(rawValue: PupCompanionPanel.companionWindowLevel.rawValue - 1)
+        p.ignoresMouseEvents = true
+
+        var behavior: NSWindow.CollectionBehavior = [.stationary, .ignoresCycle]
+        if spaceConfig.followsAllDesktopSpaces {
+            behavior.insert(.canJoinAllSpaces)
+        } else {
+            behavior.insert(.moveToActiveSpace)
+        }
+        if spaceConfig.followsFullScreenApps {
+            behavior.insert(.fullScreenAuxiliary)
+        }
+        p.collectionBehavior = behavior
+
+        let maskView = PluckedTextSlotMaskView(frame: NSRect(origin: .zero, size: maskFrame.size))
+        maskView.backgroundFill = token.editorBackgroundColor
+        maskView.strokeTint = token.foregroundColor
+        p.contentView = maskView
+
+        if spaceConfig.isEnabled {
+            p.orderFrontRegardless()
+        }
+        textMaskSlots.append(
+            ActiveTextMaskSlot(
+                tokenID: token.id,
+                ownerPID: token.ownerPID,
+                windowID: token.windowID,
+                panel: p,
+                remainingSafetyTTL: 16.0
+            )
+        )
+    }
+
+    public func removeTextMask(tokenID: String) {
+        for idx in textMaskSlots.indices.reversed() where textMaskSlots[idx].tokenID == tokenID {
+            textMaskSlots[idx].panel.orderOut(nil)
+            textMaskSlots.remove(at: idx)
+        }
+    }
+
+    public func clearAllTextMasks() {
+        for slot in textMaskSlots {
+            slot.panel.orderOut(nil)
+        }
+        textMaskSlots.removeAll()
+    }
+
+    /// Launches a plucked code-token chip immediately on a smooth parabolic return arc back into its exact editor word slot!
+    public func returnTextTokenToOrigin(
+        _ item: CarriedLootItem,
+        from screenOrigin: CGPoint,
+        spaceConfig: DesktopSpaceConfiguration
+    ) {
+        let entry = StashedDesktopLootEntry(item: item, position: screenOrigin, lifetime: 0.5)
+        applyConfiguration(spaceConfig, to: entry)
+        if spaceConfig.isEnabled {
+            entry.panel.orderFrontRegardless()
+        }
+        stashedEntries.append(entry)
+        beginReturningEntry(entry)
+    }
 
     public func showDockPluckedGhost(at seamPoint: CGPoint, edge: DockPlacement, label: String) {
         // Removed floating dashed rectangle overlay: real Dock tiles already shift cleanly on pluck,
@@ -224,6 +364,7 @@ public final class DesktopLootStageManager {
             ghost.panel.orderOut(nil)
         }
         ghostSlots.removeAll()
+        clearAllTextMasks()
     }
 
     public func applySpaceConfiguration(_ config: DesktopSpaceConfiguration) {
@@ -234,6 +375,9 @@ public final class DesktopLootStageManager {
             } else {
                 entry.panel.orderOut(nil)
             }
+        }
+        if !config.isEnabled || !config.textSnatchMischiefEnabled {
+            clearAllTextMasks()
         }
         if !config.isEnabled {
             for ghost in ghostSlots {
@@ -296,6 +440,9 @@ public final class DesktopLootStageManager {
                 entry.canvas.scaleProgress = CGFloat(max(0.25, 1.0 - t * 0.55))
                 if t >= 1.0 {
                     let finishedItem = entry.item
+                    if let tokID = finishedItem.pluckedTextTokenID {
+                        removeTextMask(tokenID: tokID)
+                    }
                     entry.panel.orderOut(nil)
                     stashedEntries.remove(at: eIdx)
                     onItemFinishedReturning?(finishedItem)
@@ -307,6 +454,17 @@ public final class DesktopLootStageManager {
                 }
             }
             eIdx -= 1
+        }
+
+        // 3. Hard safety TTL on text masks so no mask can ever stay orphaned
+        var mIdx = textMaskSlots.count - 1
+        while mIdx >= 0 {
+            textMaskSlots[mIdx].remainingSafetyTTL -= dt
+            if textMaskSlots[mIdx].remainingSafetyTTL <= 0 {
+                textMaskSlots[mIdx].panel.orderOut(nil)
+                textMaskSlots.remove(at: mIdx)
+            }
+            mIdx -= 1
         }
     }
 

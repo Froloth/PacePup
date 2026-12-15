@@ -34,7 +34,19 @@ final class LivePupInstance {
     var perchedWindowID: Int?
     var perchedWindowLastMinX: CGFloat = 0
     var perchedWindowLastTopY: CGFloat = 0
+    var perchedTextLine: PerchableTextLineSurface?
+    var perchedTextLastMinX: CGFloat = 0
+    var perchedTextLastTopY: CGFloat = 0
+    var isUserDropFall: Bool = false
+    var ignoredTextLineID: String?
+    var ignoredTextLineTimer: Double = 0
+    var parachuteCatchMaxNormalizedY: CGFloat = 0.88
     var perchRemaining: Double = 0
+
+    func clearAllPerches() {
+        perchedWindowID = nil
+        perchedTextLine = nil
+    }
 
     // Cursor curiosity, shyness, and orbit-dizzy tracking
     var cursorHoverElapsed: Double = 0
@@ -59,6 +71,7 @@ final class LivePupInstance {
     var pendingDockSeamAnchor: CGPoint?
     var pendingLiveDockTile: LiveDockTile?
     var pendingRealDesktopItem: RealDesktopIconItem?
+    var pendingTextToken: PluckableTextToken?
 
     init(
         instanceID: String,
@@ -104,6 +117,12 @@ public final class DesktopStageController {
     private var playfieldScanCooldown: Double = 0
     private var cachedWindows: [PerchableWindowSurface] = []
     private var windowScanCooldown: Double = 0.8
+    private let axTextScanner = BackgroundAXTextScanner()
+    private var cachedTextLines: [PerchableTextLineSurface] = []
+    private var textLineScanCooldown: Double = 0.15
+    private var isTextLineScanInFlight: Bool = false
+    private var activeTextTrackCooldown: Double = 0.065
+    private var isActiveTextTrackInFlight: Bool = false
 
     private let lootCatalog = DockAndDesktopLootCatalog()
     private let lootStage = DesktopLootStageManager()
@@ -154,6 +173,13 @@ public final class DesktopStageController {
 
     public var liveInstanceCount: Int {
         orderedInstanceIDs.count
+    }
+
+    public var hasActiveLootOrMasks: Bool {
+        if lootStage.hasActiveTextMasks || !lootStage.stashedEntries.isEmpty {
+            return true
+        }
+        return orderedInstanceIDs.contains { instances[$0]?.carriedLoot != nil }
     }
 
     public struct PanelDiagnostic: Codable, Sendable, Equatable {
@@ -306,6 +332,7 @@ public final class DesktopStageController {
 
     /// Lifts all active pups to the top of their screen so they parachute down together!
     public func parachuteDropAll() {
+        requestImmediateTextLineScan()
         let walkable = primaryActivePlayfield().walkableFrame
         let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
         let count = max(1, orderedInstanceIDs.count)
@@ -313,7 +340,10 @@ public final class DesktopStageController {
 
         for (idx, instID) in orderedInstanceIDs.enumerated() {
             guard let inst = instances[instID] else { continue }
-            inst.perchedWindowID = nil
+            inst.clearAllPerches()
+            inst.isUserDropFall = false
+            inst.ignoredTextLineID = nil
+            inst.parachuteCatchMaxNormalizedY = max(0.24, 0.96 - CGFloat(idx % 4) * 0.22)
             inst.velocity = .zero
             let colCenter = walkable.minX + columnWidth * (CGFloat(idx) + 0.5) - panelSize.width * 0.5
             let x = min(
@@ -360,8 +390,10 @@ public final class DesktopStageController {
         )
         instance.facingRight = Bool.random()
         instance.vitalPhase = Double.random(in: 0...10)
-        instance.windowPerchCheckTimer = Double.random(in: 12.0...28.0)
-        instance.anticsCooldown = Double.random(in: 5.0...16.0)
+        instance.windowPerchCheckTimer = Double.random(in: 3.0...8.5)
+        instance.anticsCooldown = Double.random(in: 3.5...9.5)
+        instance.parachuteCatchMaxNormalizedY = CGFloat.random(in: 0.32...0.95)
+        requestImmediateTextLineScan()
         wireMouseHandlers(for: instance)
         instance.panel.applySpaceConfiguration(spaceConfiguration)
         renderInstanceFrame(
@@ -393,12 +425,23 @@ public final class DesktopStageController {
 
     public func applySpaceConfiguration(_ config: DesktopSpaceConfiguration) {
         self.spaceConfiguration = config
+        if !config.textLinePerchingEnabled {
+            cachedTextLines.removeAll()
+        } else {
+            requestImmediateTextLineScan()
+        }
+        if !config.textSnatchMischiefEnabled {
+            recallAllPluckedTextTokens(instantUnmask: true)
+        }
         let (panelSize, spritePts) = panelDimensions(for: config.pupScale)
         cachedDockRects = DockAndScreenLayout.liveDockRectsInAppKit()
         cachedPlayfields = DockAndScreenLayout.allResolvedPlayfields()
 
         for instID in orderedInstanceIDs {
             guard let inst = instances[instID] else { continue }
+            if !config.textLinePerchingEnabled {
+                inst.perchedTextLine = nil
+            }
             let pf = DockAndScreenLayout.playfield(containing: inst.position, from: cachedPlayfields)
             let bounds = pf.walkableFrame
             let floorY = bounds.minY - PupCanvasView.bottomPadding
@@ -428,7 +471,7 @@ public final class DesktopStageController {
             for instID in orderedInstanceIDs {
                 guard let inst = instances[instID], !inst.isDragging else { continue }
                 switch inst.routine {
-                case .parachuteDrop, .propellerFlight, .wallClimb, .wallPeek, .wallSlide, .digDock, .pluckDockIcon, .approachDockSlot:
+                case .parachuteDrop, .propellerFlight, .wallClimb, .wallPeek, .wallSlide, .digDock, .pluckDockIcon, .approachDockSlot, .approachTextToken, .pluckTextToken:
                     continue
                 default:
                     break
@@ -484,7 +527,7 @@ public final class DesktopStageController {
             }
         }
 
-        inst.perchedWindowID = nil
+        inst.clearAllPerches()
         inst.velocity = .zero
         inst.routine = .propellerFlight(
             elapsed: 0,
@@ -520,7 +563,7 @@ public final class DesktopStageController {
             stashPupCarriedLoot(inst, item: existing)
         }
 
-        inst.perchedWindowID = nil
+        inst.clearAllPerches()
         inst.velocity = .zero
         inst.pendingLiveDockTile = liveTarget.tile
         inst.pendingDockSeamAnchor = liveTarget.slot.dockSeamAnchor
@@ -558,7 +601,21 @@ public final class DesktopStageController {
         triggerDockMischief(instanceID: inst.instanceID, preferPluck: true)
     }
 
-    /// Restores all moved/hidden real Desktop files, Finder arrangement, and plucked Dock tiles immediately.
+    /// Sends a pup to pluck a visible word/token non-destructively from an active editor (`Xcode`, `Notes`, `TextEdit`)!
+    /// If perched on a text line, tugs a word right out of that line; otherwise flies up via propeller to swoop a word!
+    public func triggerTextTokenSnatch(instanceID: String? = nil) {
+        guard let inst = pickTargetInstance(preferredID: instanceID) else { return }
+        if let existing = inst.carriedLoot {
+            stashPupCarriedLoot(inst, item: existing)
+        }
+        scheduleTextTokenPluck(
+            for: inst,
+            mustStayOnCurrentLine: false,
+            avoidNearCaret: false
+        )
+    }
+
+    /// Restores all moved/hidden real Desktop files, Finder arrangement, plucked Dock tiles, and masked text tokens immediately.
     public func returnAllCarriedAndStashedLoot() {
         for instID in orderedInstanceIDs {
             guard let inst = instances[instID] else { continue }
@@ -567,9 +624,37 @@ public final class DesktopStageController {
             inst.pendingDockLoot = nil
             inst.pendingLiveDockTile = nil
             inst.pendingRealDesktopItem = nil
+            inst.pendingTextToken = nil
         }
         lootStage.clearAll()
         RealDesktopAndDockBridge.shared.restoreAllRealMischief(relaunchDockIfNeeded: true)
+    }
+
+    /// Recalls any non-destructively plucked editor text tokens. When `instantUnmask` is true (e.g. on user `keyDown` or `scrollWheel`),
+    /// removes the editor gap mask in 0.00s so typing/scrolling is never obscured for even a single frame.
+    public func recallAllPluckedTextTokens(instantUnmask: Bool) {
+        if instantUnmask {
+            lootStage.clearAllTextMasks()
+        }
+        let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
+        for instID in orderedInstanceIDs {
+            guard let inst = instances[instID] else { continue }
+            inst.pendingTextToken = nil
+            if inst.pendingDockLoot?.kind == .textToken {
+                inst.pendingDockLoot = nil
+            }
+            if let carried = inst.carriedLoot, carried.kind == .textToken {
+                inst.carriedLoot = nil
+                inst.carriedLootRemaining = 0
+                if !instantUnmask {
+                    let origin = CGPoint(
+                        x: inst.position.x + panelSize.width * 0.5 - 41,
+                        y: max(16, inst.position.y + 18)
+                    )
+                    lootStage.returnTextTokenToOrigin(carried, from: origin, spaceConfig: spaceConfiguration)
+                }
+            }
+        }
     }
 
     private func pickTargetInstance(preferredID: String?) -> LivePupInstance? {
@@ -600,6 +685,16 @@ public final class DesktopStageController {
                 fullPath: fullPath,
                 itemName: itemName,
                 atAppKitPoint: dropCenterPt
+            )
+            return
+        }
+
+        // 1.5 Non-destructive plucked editor word chip: fly immediately in a smooth parabolic arc right back into its code slot!
+        if item.kind == .textToken {
+            lootStage.returnTextTokenToOrigin(
+                item,
+                from: CGPoint(x: dropCenterPt.x - 41, y: max(16, inst.position.y + 14)),
+                spaceConfig: spaceConfiguration
             )
             return
         }
@@ -660,9 +755,20 @@ public final class DesktopStageController {
             )
         }
 
+        // Background native `AXTextArea` / `AXTextField` text-line scan & 15 Hz active perch scroll/edit tracking
+        scheduleBackgroundTextLineScanIfNeeded(dt: dt, spritePts: spritePts)
+        scheduleActiveTextPerchTrackingIfNeeded(dt: dt, spritePts: spritePts)
+
         // True macOS HID idle seconds across mouse and keyboard (`~0` = kCGAnyInputEventType)
         let userIdleSeconds = Self.secondsSinceAnyUserHIDInput()
+        let keyIdleSeconds = Self.secondsSinceLastKeyDown()
+        let scrollIdleSeconds = Self.secondsSinceLastScrollWheel()
         let mouseScreenPt = NSEvent.mouseLocation
+
+        // Zero-latency safety recall: the instant the user types a key or scrolls, unmask all editor words in 0.00s!
+        if lootStage.hasActiveTextMasks && (keyIdleSeconds < 0.24 || scrollIdleSeconds < 0.24) {
+            recallAllPluckedTextTokens(instantUnmask: true)
+        }
 
         for instID in orderedInstanceIDs {
             guard let inst = instances[instID] else { continue }
@@ -686,12 +792,18 @@ public final class DesktopStageController {
             inst.dizzyCooldown = max(0, inst.dizzyCooldown - dt)
             inst.anticsCooldown = max(0, inst.anticsCooldown - dt)
             inst.wallClimbCooldown = max(0, inst.wallClimbCooldown - dt)
+            if inst.ignoredTextLineTimer > 0 {
+                inst.ignoredTextLineTimer = max(0, inst.ignoredTextLineTimer - dt)
+                if inst.ignoredTextLineTimer <= 0 {
+                    inst.ignoredTextLineID = nil
+                }
+            }
 
             // Count down carried loot lifetime and stash gently onto desktop when finished carrying
             if let carried = inst.carriedLoot {
                 inst.carriedLootRemaining -= dt
                 let inAirOrSpecial: Bool = switch inst.routine {
-                case .propellerFlight, .parachuteDrop, .digDock, .pluckDockIcon:
+                case .propellerFlight, .parachuteDrop, .digDock, .pluckDockIcon, .approachTextToken, .pluckTextToken:
                     true
                 default:
                     inst.isDragging
@@ -763,7 +875,7 @@ public final class DesktopStageController {
                 transform.parachuteDeployProgress = nextDeploy
                 transform.rotationDegrees = CGFloat(sin(swayPhase)) * 9.5
 
-                // Check landing on an open window title bar during parachute glide!
+                // Check landing on an open window title bar or native editor text line during parachute glide!
                 var landedY: CGFloat?
                 let midX = inst.position.x + panelSize.width * 0.5
                 for surface in cachedWindows {
@@ -772,6 +884,7 @@ public final class DesktopStageController {
                        inst.position.y <= perchY + 5,
                        midX >= surface.minX + 22,
                        midX <= surface.maxX - 22 {
+                        inst.perchedTextLine = nil
                         inst.perchedWindowID = surface.id
                         inst.perchedWindowLastMinX = surface.minX
                         inst.perchedWindowLastTopY = surface.topY
@@ -779,6 +892,19 @@ public final class DesktopStageController {
                         landedY = perchY
                         break
                     }
+                }
+                if landedY == nil,
+                   let textPerchY = tryCatchTextLineSurface(
+                    inst,
+                    previousY: previousY,
+                    currentY: inst.position.y,
+                    panelSize: panelSize,
+                    spritePts: spritePts,
+                    walkable: walkable,
+                    allowNonShelfLines: false,
+                    maxNormalizedY: inst.parachuteCatchMaxNormalizedY
+                   ) {
+                    landedY = textPerchY
                 }
                 if landedY == nil && inst.position.y <= mainFloorY {
                     landedY = mainFloorY
@@ -820,7 +946,7 @@ public final class DesktopStageController {
                 continue
             }
 
-            // 3. Resolve Active Support Floor (Dock / Screen Floor vs Open Window Title Bar)
+            // 3. Resolve Active Support Floor (Dock / Screen Floor vs Open Window Title Bar vs Native Text Line)
             var activeFloorY = mainFloorY
             var activeMinX = screenMinX
             var activeMaxX = screenMaxX
@@ -842,6 +968,7 @@ public final class DesktopStageController {
                     if inst.perchRemaining <= 0 || activeMaxX < activeMinX {
                         inst.perchedWindowID = nil
                         if (inst.position.y - mainFloorY) > 150 {
+                            inst.parachuteCatchMaxNormalizedY = 0.65
                             inst.routine = .parachuteDrop(
                                 releaseDelay: 0,
                                 deployProgress: 0.35,
@@ -858,10 +985,64 @@ public final class DesktopStageController {
                 } else {
                     inst.perchedWindowID = nil
                 }
+            } else if let textSurface = inst.perchedTextLine {
+                let dxLine = textSurface.minX - inst.perchedTextLastMinX
+                let dyLine = textSurface.topY - inst.perchedTextLastTopY
+                inst.position.x += dxLine
+                inst.position.y += dyLine
+                inst.perchedTextLastMinX = textSurface.minX
+                inst.perchedTextLastTopY = textSurface.topY
+
+                let pawHalf = min(max(12.0, spritePts * 0.20), textSurface.appKitFrame.width * 0.40)
+                activeFloorY = textSurface.topY - PupCanvasView.bottomPadding - 2
+                activeMinX = max(screenMinX, textSurface.minX + pawHalf - panelSize.width * 0.5)
+                activeMaxX = min(screenMaxX, textSurface.maxX - pawHalf - panelSize.width * 0.5)
+                inst.perchRemaining -= dt
+
+                let pupCenterX = inst.position.x + panelSize.width * 0.5
+                let slippedOffTextSpan = pupCenterX < (textSurface.minX - 10) || pupCenterX > (textSurface.maxX + 10)
+                let activelyTypingNearPup = textSurface.isNearActiveCaret && keyIdleSeconds < 1.8
+
+                if activelyTypingNearPup {
+                    // Politely hop off the active caret line immediately when the user starts typing nearby!
+                    inst.ignoredTextLineID = textSurface.id
+                    inst.ignoredTextLineTimer = 2.4
+                    inst.perchedTextLine = nil
+                    inst.velocity = CGVector(dx: inst.facingRight ? 68 : -68, dy: 96)
+                    activeFloorY = mainFloorY
+                    activeMinX = screenMinX
+                    activeMaxX = screenMaxX
+                } else if slippedOffTextSpan || activeMaxX < activeMinX {
+                    inst.ignoredTextLineID = textSurface.id
+                    inst.ignoredTextLineTimer = 1.1
+                    inst.perchedTextLine = nil
+                    activeFloorY = mainFloorY
+                    activeMinX = screenMinX
+                    activeMaxX = screenMaxX
+                } else if inst.perchRemaining <= 0 {
+                    inst.ignoredTextLineID = textSurface.id
+                    inst.ignoredTextLineTimer = 1.6
+                    inst.perchedTextLine = nil
+                    if (inst.position.y - mainFloorY) > 220 {
+                        let currentNormY = max(0.18, (textSurface.topY - walkable.minY) / max(1, walkable.height) - 0.16)
+                        inst.parachuteCatchMaxNormalizedY = currentNormY
+                        inst.routine = .parachuteDrop(
+                            releaseDelay: 0,
+                            deployProgress: 0.35,
+                            swaySeed: Double.random(in: 0...(2 * .pi))
+                        )
+                        continue
+                    } else {
+                        inst.velocity = CGVector(dx: inst.facingRight ? 58 : -58, dy: 108)
+                        activeFloorY = mainFloorY
+                        activeMinX = screenMinX
+                        activeMaxX = screenMaxX
+                    }
+                }
             }
 
             // If auto-hidden Dock popped up above the pup's feet, lift the pup smoothly onto the Dock shelf!
-            if inst.perchedWindowID == nil && inst.position.y < activeFloorY {
+            if inst.perchedWindowID == nil && inst.perchedTextLine == nil && inst.position.y < activeFloorY {
                 inst.position.y = min(activeFloorY, inst.position.y + 260.0 * CGFloat(dt))
             }
 
@@ -912,7 +1093,7 @@ public final class DesktopStageController {
                     inst.velocity.dy = -abs(inst.velocity.dy) * 0.25
                 }
 
-                if inst.perchedWindowID == nil && inst.velocity.dy < 0 {
+                if inst.perchedWindowID == nil && inst.perchedTextLine == nil && inst.velocity.dy < 0 {
                     let midX = inst.position.x + panelSize.width * 0.5
                     for surface in cachedWindows {
                         let perchY = surface.topY - PupCanvasView.bottomPadding - 2
@@ -924,14 +1105,34 @@ public final class DesktopStageController {
                             inst.perchedWindowLastMinX = surface.minX
                             inst.perchedWindowLastTopY = surface.topY
                             inst.perchRemaining = Double.random(in: 14.0...28.0)
+                            inst.isUserDropFall = false
                             activeFloorY = perchY
                             break
+                        }
+                    }
+                    if inst.perchedWindowID == nil,
+                       let textPerchY = tryCatchTextLineSurface(
+                        inst,
+                        previousY: previousY,
+                        currentY: inst.position.y,
+                        panelSize: panelSize,
+                        spritePts: spritePts,
+                        walkable: walkable,
+                        allowNonShelfLines: inst.isUserDropFall,
+                        maxNormalizedY: 1.0
+                       ) {
+                        activeFloorY = textPerchY
+                        if let landedLine = inst.perchedTextLine {
+                            let pawHalf = min(max(12.0, spritePts * 0.20), landedLine.appKitFrame.width * 0.40)
+                            activeMinX = max(screenMinX, landedLine.minX + pawHalf - panelSize.width * 0.5)
+                            activeMaxX = min(screenMaxX, landedLine.maxX - pawHalf - panelSize.width * 0.5)
                         }
                     }
                 }
 
                 if inst.position.y <= activeFloorY {
                     inst.position.y = activeFloorY
+                    inst.isUserDropFall = false
                     let impactSpeed = abs(inst.velocity.dy)
                     if impactSpeed > 320 {
                         inst.velocity.dy = min(210, impactSpeed * 0.22)
@@ -963,11 +1164,13 @@ public final class DesktopStageController {
             inst.position.y = activeFloorY
             inst.position.x = min(max(activeMinX, inst.position.x), activeMaxX)
 
-            // 6. Spontaneous Window-Perch Leap (every ~20-40s!)
-            if inst.perchedWindowID == nil && latestVitalInput.mode != .feverish {
+            // 6. Spontaneous Window-Perch or Diagonal Editor Text-Line Leap!
+            if inst.perchedWindowID == nil && inst.perchedTextLine == nil && latestVitalInput.mode != .feverish {
                 inst.windowPerchCheckTimer -= dt
                 if inst.windowPerchCheckTimer <= 0 {
-                    inst.windowPerchCheckTimer = Double.random(in: 20.0...42.0)
+                    inst.windowPerchCheckTimer = cachedTextLines.isEmpty
+                        ? Double.random(in: 16.0...32.0)
+                        : Double.random(in: 7.0...15.0)
                     let pupCenter = inst.position.x + panelSize.width * 0.5
                     if let targetWin = cachedWindows.first(where: {
                         pupCenter >= $0.minX + 20 && pupCenter <= $0.maxX - 20 && ($0.topY - mainFloorY) < 440
@@ -977,6 +1180,37 @@ public final class DesktopStageController {
                         inst.triggerSquish(duration: 0.22, amplitude: 0.16)
                         inst.position.y += 3
                         continue
+                    } else if spaceConfiguration.textLinePerchingEnabled,
+                              keyIdleSeconds > 2.0 {
+                        let reachableShelves = cachedTextLines.filter { line in
+                            let elev = line.topY - mainFloorY
+                            let clampedX = min(max(pupCenter, line.minX + 24), line.maxX - 24)
+                            return line.isBlockTopShelf
+                                && !line.isNearActiveCaret
+                                && line.appKitFrame.width >= max(96.0, spritePts * 1.15)
+                                && elev >= 42 && elev <= 430
+                                && abs(clampedX - pupCenter) <= 380
+                        }
+                        if let targetLine = reachableShelves.randomElement(using: &rng),
+                           Double.random(in: 0...1) < 0.68 {
+                            let climbDist = max(48, targetLine.topY - mainFloorY)
+                            let goalCenterX = min(max(pupCenter, targetLine.minX + 28), targetLine.maxX - 28)
+                            let dxJump = goalCenterX - pupCenter
+                            let peakH = climbDist + 36.0
+                            let vy = sqrt(2.0 * 1480.0 * peakH)
+                            let tDesc = sqrt(max(0.01, 2.0 * (peakH - climbDist) / 1480.0))
+                            let tTotal = Double(vy / 1480.0 + tDesc)
+                            // Compensate for horizontal air drag `velocity.dx *= pow(0.35, dt)` (`-ln(0.35) = 1.0498`)
+                            let dragSpan = max(0.18, (1.0 - pow(0.35, tTotal)) / 1.0498)
+                            let vx = max(-420.0, min(420.0, dxJump / CGFloat(dragSpan)))
+                            if abs(dxJump) > 8 {
+                                inst.facingRight = dxJump > 0
+                            }
+                            inst.velocity = CGVector(dx: vx, dy: vy)
+                            inst.triggerSquish(duration: 0.22, amplitude: 0.16)
+                            inst.position.y += 3
+                            continue
+                        }
                     }
                 }
             }
@@ -1119,11 +1353,19 @@ public final class DesktopStageController {
         inst.currentAnimation = .dangle
         inst.frameCursor += dt * 4.6
 
-        // Mid-flight REAL Desktop Icon Snatch (only when physically arriving at `bla`'s real wallpaper coordinates!)
+        // Mid-flight REAL Desktop Icon OR Non-Destructive Editor Word Snatch!
         if snatchesIcon && !didSnatch && dist <= 26.0 {
             didSnatch = true
             if inst.carriedLoot == nil {
-                if let realFile = inst.pendingRealDesktopItem,
+                if let pendingWord = inst.pendingTextToken,
+                   let preparedChip = inst.pendingDockLoot {
+                    lootStage.showPluckedTextMask(for: pendingWord, spaceConfig: spaceConfiguration)
+                    inst.carriedLoot = preparedChip
+                    inst.carriedLootRemaining = Double.random(in: 8.5...12.5)
+                    inst.pendingTextToken = nil
+                    inst.pendingDockLoot = nil
+                    inst.triggerSquish(duration: 0.30, amplitude: 0.20)
+                } else if let realFile = inst.pendingRealDesktopItem,
                    let preparedLoot = inst.pendingDockLoot,
                    RealDesktopAndDockBridge.shared.pickUpRealDesktopFile(realFile) {
                     inst.carriedLoot = preparedLoot
@@ -1201,6 +1443,262 @@ public final class DesktopStageController {
             }
         }
         return minimum == .greatestFiniteMagnitude ? 0 : minimum
+    }
+
+    private static func secondsSinceLastKeyDown() -> Double {
+        let sec = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+        return (sec.isFinite && sec >= 0) ? sec : 999.0
+    }
+
+    private static func secondsSinceLastScrollWheel() -> Double {
+        let sec = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .scrollWheel)
+        return (sec.isFinite && sec >= 0) ? sec : 999.0
+    }
+
+    private func scheduleTextTokenPluck(
+        for inst: LivePupInstance,
+        mustStayOnCurrentLine: Bool,
+        avoidNearCaret: Bool
+    ) {
+        if cachedPlayfields.isEmpty {
+            cachedPlayfields = DockAndScreenLayout.allResolvedPlayfields()
+        }
+        let (_, spritePts) = panelDimensions(for: spaceConfiguration.pupScale)
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? cachedPlayfields[0].screenFrame.height
+        let unionWalkable = cachedPlayfields.reduce(cachedPlayfields[0].walkableFrame) { $0.union($1.walkableFrame) }
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let preferredLineID = inst.perchedTextLine?.id
+        let pupCenterX = inst.position.x + (spritePts + PupCanvasView.horizontalPadding * 2) * 0.5
+        let excludedIDs = lootStage.activeMaskedTokenIDs
+        let isDarkApp = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let existingLines = cachedTextLines
+        let instID = inst.instanceID
+        let scanner = axTextScanner
+
+        Task { [weak self] in
+            var lines = existingLines
+            if lines.isEmpty {
+                lines = await scanner.scanVisibleTextLines(
+                    excludingPID: selfPID,
+                    frontmostPID: frontmostPID,
+                    primaryScreenHeight: primaryHeight,
+                    walkableFrame: unionWalkable,
+                    pupSize: spritePts
+                )
+            }
+            let candidatePool = mustStayOnCurrentLine
+                ? lines.filter { $0.id == preferredLineID }
+                : lines
+            guard !candidatePool.isEmpty,
+                  let token = await scanner.pickPluckableTextToken(
+                    from: candidatePool,
+                    preferredLineID: preferredLineID,
+                    nearAppKitX: pupCenterX,
+                    excludedTokenIDs: excludedIDs,
+                    avoidNearCaret: avoidNearCaret,
+                    systemDarkFallback: isDarkApp,
+                    excludingPID: selfPID,
+                    primaryScreenHeight: primaryHeight,
+                    walkableFrame: unionWalkable
+                  ) else {
+                return
+            }
+
+            await MainActor.run { [weak self] in
+                guard let self,
+                      let liveInst = self.instances[instID],
+                      !liveInst.isDragging,
+                      liveInst.carriedLoot == nil else {
+                    return
+                }
+                if self.cachedTextLines.isEmpty && !lines.isEmpty {
+                    self.cachedTextLines = lines
+                }
+                let (panelSize, _) = self.panelDimensions(for: self.spaceConfiguration.pupScale)
+                let preparedChip = self.lootCatalog.makeTextTokenLoot(from: token)
+                liveInst.pendingTextToken = token
+                liveInst.pendingDockLoot = preparedChip
+                liveInst.anticsCooldown = Double.random(in: 16.0...28.0)
+
+                if liveInst.perchedTextLine?.id == token.lineSurface.id {
+                    let targetOriginX = token.appKitFrame.midX - panelSize.width * 0.5
+                    liveInst.routine = .approachTextToken(targetX: targetOriginX)
+                } else if !mustStayOnCurrentLine {
+                    let pf = DockAndScreenLayout.playfield(containing: liveInst.position, from: self.cachedPlayfields)
+                    let walkable = pf.walkableFrame
+                    let minX = walkable.minX + 12
+                    let maxX = max(minX + 8, walkable.maxX - panelSize.width - 12)
+                    let minY = walkable.minY + 16
+                    let maxY = max(minY + 16, walkable.maxY - panelSize.height - 12)
+                    let goalX = min(max(minX, token.appKitFrame.midX - panelSize.width * 0.5), maxX)
+                    let goalY = min(max(minY, token.appKitFrame.minY - panelSize.height * 0.36), maxY)
+
+                    liveInst.clearAllPerches()
+                    liveInst.velocity = .zero
+                    liveInst.routine = .propellerFlight(
+                        elapsed: 0,
+                        totalDuration: Double.random(in: 5.4...7.8),
+                        targetX: goalX,
+                        targetY: goalY,
+                        snatchesDesktopIcon: true,
+                        didSnatch: false
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - Native `AXTextArea` / `AXTextField` Text-Line Landing & Live Scroll Tracking
+
+    private func requestImmediateTextLineScan() {
+        guard spaceConfiguration.textLinePerchingEnabled else { return }
+        textLineScanCooldown = 0
+    }
+
+    private func scheduleBackgroundTextLineScanIfNeeded(dt: Double, spritePts: CGFloat) {
+        guard spaceConfiguration.textLinePerchingEnabled else { return }
+        textLineScanCooldown -= dt
+        guard textLineScanCooldown <= 0, !isTextLineScanInFlight, !cachedPlayfields.isEmpty else {
+            return
+        }
+        textLineScanCooldown = 1.45
+        isTextLineScanInFlight = true
+
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? cachedPlayfields[0].screenFrame.height
+        let unionWalkable = cachedPlayfields.reduce(cachedPlayfields[0].walkableFrame) { $0.union($1.walkableFrame) }
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let scanner = axTextScanner
+
+        Task { [weak self] in
+            let surfaces = await scanner.scanVisibleTextLines(
+                excludingPID: selfPID,
+                frontmostPID: frontmostPID,
+                primaryScreenHeight: primaryHeight,
+                walkableFrame: unionWalkable,
+                pupSize: spritePts
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isTextLineScanInFlight = false
+                if self.spaceConfiguration.textLinePerchingEnabled {
+                    self.cachedTextLines = surfaces
+                }
+            }
+        }
+    }
+
+    private func scheduleActiveTextPerchTrackingIfNeeded(dt: Double, spritePts: CGFloat) {
+        guard spaceConfiguration.textLinePerchingEnabled else { return }
+        var seenIDs = Set<String>()
+        var queries: [TrackedTextLineQuery] = []
+        for instID in orderedInstanceIDs {
+            if let surface = instances[instID]?.perchedTextLine, seenIDs.insert(surface.id).inserted {
+                queries.append(TrackedTextLineQuery(from: surface))
+            }
+        }
+        guard !queries.isEmpty else { return }
+
+        activeTextTrackCooldown -= dt
+        guard activeTextTrackCooldown <= 0, !isActiveTextTrackInFlight, !cachedPlayfields.isEmpty else {
+            return
+        }
+        activeTextTrackCooldown = 0.065
+        isActiveTextTrackInFlight = true
+
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? cachedPlayfields[0].screenFrame.height
+        let unionWalkable = cachedPlayfields.reduce(cachedPlayfields[0].walkableFrame) { $0.union($1.walkableFrame) }
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let scanner = axTextScanner
+
+        Task { [weak self] in
+            let updates = await scanner.refreshTrackedLines(
+                queries,
+                excludingPID: selfPID,
+                frontmostPID: frontmostPID,
+                primaryScreenHeight: primaryHeight,
+                walkableFrame: unionWalkable,
+                pupSize: spritePts
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isActiveTextTrackInFlight = false
+                guard self.spaceConfiguration.textLinePerchingEnabled else { return }
+
+                for instID in self.orderedInstanceIDs {
+                    guard let inst = self.instances[instID],
+                          let activeLine = inst.perchedTextLine else { continue }
+                    if let refreshed = updates[activeLine.id] {
+                        inst.perchedTextLine = refreshed
+                    } else {
+                        // Scrolled out of editor viewport, deleted, or covered by another window!
+                        inst.ignoredTextLineID = activeLine.id
+                        inst.ignoredTextLineTimer = 0.9
+                        inst.perchedTextLine = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private func tryCatchTextLineSurface(
+        _ inst: LivePupInstance,
+        previousY: CGFloat,
+        currentY: CGFloat,
+        panelSize: CGSize,
+        spritePts: CGFloat,
+        walkable: CGRect,
+        allowNonShelfLines: Bool,
+        maxNormalizedY: CGFloat
+    ) -> CGFloat? {
+        guard spaceConfiguration.textLinePerchingEnabled, !cachedTextLines.isEmpty else {
+            return nil
+        }
+        let centerX = inst.position.x + panelSize.width * 0.5
+        let pawHalfSpan = max(11.0, spritePts * 0.18)
+        let minRequiredWidth = allowNonShelfLines
+            ? max(44.0, spritePts * 0.54)
+            : max(104.0, spritePts * 1.22)
+        let maxCatchY = walkable.minY + walkable.height * maxNormalizedY
+
+        for surface in cachedTextLines {
+            if surface.id == inst.ignoredTextLineID { continue }
+            if surface.appKitFrame.width < minRequiredWidth { continue }
+            if !allowNonShelfLines {
+                if !surface.isBlockTopShelf || surface.isNearActiveCaret || surface.topY > maxCatchY {
+                    continue
+                }
+            }
+
+            let margin = min(pawHalfSpan * 0.45, surface.appKitFrame.width * 0.22)
+            guard centerX >= surface.minX + margin,
+                  centerX <= surface.maxX - margin else {
+                continue
+            }
+
+            let perchY = surface.topY - PupCanvasView.bottomPadding - 2
+            if previousY >= perchY - 4, currentY <= perchY + 6 {
+                inst.perchedWindowID = nil
+                inst.perchedTextLine = surface
+                inst.perchedTextLastMinX = surface.minX
+                inst.perchedTextLastTopY = surface.topY
+                inst.perchRemaining = allowNonShelfLines
+                    ? Double.random(in: 18.0...32.0)
+                    : Double.random(in: 12.0...24.0)
+                inst.isUserDropFall = false
+
+                let pawClamp = min(max(12.0, spritePts * 0.20), surface.appKitFrame.width * 0.40)
+                let minOriginX = surface.minX + pawClamp - panelSize.width * 0.5
+                let maxOriginX = surface.maxX - pawClamp - panelSize.width * 0.5
+                if maxOriginX >= minOriginX {
+                    inst.position.x = min(max(minOriginX, inst.position.x), maxOriginX)
+                }
+                return perchY
+            }
+        }
+        return nil
     }
 
     // MARK: - True ±90° Wall Walking, Wall Sitting, Side-Dock Approach & Nose-Down Descent
@@ -1700,6 +2198,92 @@ public final class DesktopStageController {
                 inst.routine = .pluckDockIcon(elapsed: nextElapsed, totalDuration: total, dockEdge: dockEdge)
             }
 
+        case .approachTextToken(let targetX):
+            let goalX = min(max(floorMinX, targetX), floorMaxX)
+            let dx = goalX - inst.position.x
+            if abs(dx) <= 5.0 {
+                inst.position.x = goalX
+                inst.triggerSquish(duration: 0.20, amplitude: 0.14)
+                inst.routine = .pluckTextToken(elapsed: 0, totalDuration: 1.45)
+            } else {
+                inst.facingRight = dx > 0
+                let step = min(abs(dx), 110.0 * CGFloat(dt))
+                inst.position.x += (dx > 0 ? step : -step)
+                inst.currentAnimation = .run
+                inst.frameCursor += dt * 9.2
+                transform.hopOffsetY = abs(sin(CGFloat(inst.frameCursor) * .pi)) * 2.8
+            }
+
+        case .pluckTextToken(let elapsed, let totalDuration):
+            guard inst.pendingTextToken != nil, inst.pendingDockLoot != nil else {
+                transitionToNextRoutine(inst, floorMinX: floorMinX, floorMaxX: floorMaxX, floorY: floorY, ceilingMaxY: ceilingMaxY)
+                return
+            }
+            let total = max(1.05, totalDuration)
+            let nextElapsed = elapsed + dt
+            let progress = min(1.0, CGFloat(nextElapsed / total))
+            let popMoment: CGFloat = 0.62
+
+            if progress < popMoment {
+                let tugP = progress / popMoment
+                inst.currentAnimation = .walk
+                inst.frameCursor += dt * 7.5
+                let strainShake = CGFloat(sin(nextElapsed * 36.0)) * 2.5
+                let pullLean: CGFloat = inst.facingRight ? 17.0 : -17.0
+                transform.rotationDegrees = pullLean + strainShake
+                transform.scaleX *= 1.04
+                transform.scaleY *= 0.95
+                transform.dockMischief = .plucking(
+                    tugProgress: tugP,
+                    popBurstProgress: 0,
+                    facingRight: inst.facingRight,
+                    dockEdge: .bottom
+                )
+            } else {
+                // POP! Non-destructively mask the word slot on the editor line and place the word chip in the pup's jaws!
+                if inst.carriedLoot == nil,
+                   let token = inst.pendingTextToken,
+                   let chip = inst.pendingDockLoot {
+                    lootStage.showPluckedTextMask(for: token, spaceConfig: spaceConfiguration)
+                    inst.carriedLoot = chip
+                    inst.carriedLootRemaining = Double.random(in: 8.5...12.5)
+                    inst.pendingTextToken = nil
+                    inst.pendingDockLoot = nil
+                    inst.triggerSquish(duration: 0.32, amplitude: 0.21)
+                }
+                let popP = min(1.0, (progress - popMoment) / max(0.05, 1.0 - popMoment))
+                inst.currentAnimation = .happy
+                inst.frameCursor += dt * 7.0
+                let recoilDir: CGFloat = inst.facingRight ? -1.0 : 1.0
+                inst.position.x = min(max(floorMinX, inst.position.x + recoilDir * 64.0 * CGFloat(dt)), floorMaxX)
+                transform.hopOffsetY = sin(popP * .pi) * 13.0
+                transform.dockMischief = .plucking(
+                    tugProgress: 1.0,
+                    popBurstProgress: popP,
+                    facingRight: inst.facingRight,
+                    dockEdge: .bottom
+                )
+            }
+
+            if nextElapsed >= total {
+                inst.pendingTextToken = nil
+                inst.pendingDockLoot = nil
+                inst.anticsCooldown = Double.random(in: 16.0...28.0)
+                transform.dockMischief = .none
+                transform.rotationDegrees = 0
+                let getawayTarget = PupBehaviorPlanner.pickNearbyDestination(
+                    from: inst.position.x,
+                    minX: floorMinX,
+                    maxX: floorMaxX,
+                    minDist: 75,
+                    maxDist: 210,
+                    rng: &rng
+                )
+                inst.routine = .targetStroll(targetX: getawayTarget, speedScale: 1.15, midHopAtDistance: nil)
+            } else {
+                inst.routine = .pluckTextToken(elapsed: nextElapsed, totalDuration: total)
+            }
+
         case .parachuteDrop, .propellerFlight, .wallClimb, .wallPeek, .approachDockSlot, .wallSlide:
             break
         }
@@ -1716,16 +2300,22 @@ public final class DesktopStageController {
             containing: inst.position,
             from: cachedPlayfields.isEmpty ? DockAndScreenLayout.allResolvedPlayfields() : cachedPlayfields
         )
+        let canAutoSnatchText = spaceConfiguration.textSnatchMischiefEnabled
+            && Self.secondsSinceLastKeyDown() > 3.0
+            && Self.secondsSinceLastScrollWheel() > 1.8
         let ctx = PupDecisionContext(
             currentX: inst.position.x,
             floorMinX: floorMinX,
             floorMaxX: floorMaxX,
             floorY: floorY,
             ceilingMaxY: ceilingMaxY,
-            isOnWindowPerch: inst.perchedWindowID != nil,
+            isOnWindowPerch: inst.perchedWindowID != nil || inst.perchedTextLine != nil,
+            isOnTextLinePerch: inst.perchedTextLine != nil,
+            hasVisibleEditorTextLines: !cachedTextLines.isEmpty,
             dockPlacement: pf.dockPlacement,
             isCarryingLoot: inst.carriedLoot != nil,
             playfulAnticsEnabled: spaceConfiguration.playfulAnticsEnabled,
+            textSnatchMischiefEnabled: canAutoSnatchText,
             anticsCooldownRemaining: inst.anticsCooldown,
             wallClimbCooldownRemaining: inst.wallClimbCooldown,
             vitalMode: latestVitalInput.mode,
@@ -1790,11 +2380,39 @@ public final class DesktopStageController {
 
         case .propellerFlight(let el, let dur, var tx, var ty, var shouldSnatch, let did):
             inst.anticsCooldown = Double.random(in: 15.0...26.0)
+            let preferEditorToken = shouldSnatch
+                && canAutoSnatchText
+                && !cachedTextLines.isEmpty
+                && Double.random(in: 0...1, using: &rng) < 0.60
+            if preferEditorToken {
+                // Cruise momentarily while async token picker targets a live word in Xcode/Notes!
+                inst.routine = .propellerFlight(
+                    elapsed: el,
+                    totalDuration: dur,
+                    targetX: tx,
+                    targetY: ty,
+                    snatchesDesktopIcon: false,
+                    didSnatch: did
+                )
+                scheduleTextTokenPluck(for: inst, mustStayOnCurrentLine: false, avoidNearCaret: true)
+                return
+            }
             if shouldSnatch, let realDesktop = lootCatalog.pickRealDesktopFileTarget(rng: &rng) {
                 inst.pendingRealDesktopItem = realDesktop.desktopItem
                 inst.pendingDockLoot = realDesktop.loot
                 tx = min(max(floorMinX + 12, realDesktop.desktopItem.appKitPosition.x - panelSize.width * 0.5), floorMaxX - 12)
                 ty = min(max(floorY + 12, realDesktop.desktopItem.appKitPosition.y - panelSize.height * 0.38), ceilingMaxY - 12)
+            } else if shouldSnatch && canAutoSnatchText && !cachedTextLines.isEmpty {
+                inst.routine = .propellerFlight(
+                    elapsed: el,
+                    totalDuration: dur,
+                    targetX: tx,
+                    targetY: ty,
+                    snatchesDesktopIcon: false,
+                    didSnatch: did
+                )
+                scheduleTextTokenPluck(for: inst, mustStayOnCurrentLine: false, avoidNearCaret: true)
+                return
             } else {
                 shouldSnatch = false
             }
@@ -1806,6 +2424,12 @@ public final class DesktopStageController {
                 snatchesDesktopIcon: shouldSnatch,
                 didSnatch: did
             )
+
+        case .pluckTextToken:
+            inst.anticsCooldown = Double.random(in: 11.0...20.0)
+            let stayOnLine = (inst.perchedTextLine != nil)
+            inst.routine = .lookAround(remaining: 1.5, nextFlipIn: 0.7, flipsRemaining: 1)
+            scheduleTextTokenPluck(for: inst, mustStayOnCurrentLine: stayOnLine, avoidNearCaret: true)
 
         default:
             break
@@ -1868,17 +2492,24 @@ public final class DesktopStageController {
 
         if dist < 48 && inst.shyCooldown <= 0 {
             inst.cursorHoverElapsed += dt
-            if inst.cursorHoverElapsed >= 1.5 {
+            let hoverThreshold = (inst.perchedTextLine != nil) ? 0.65 : 1.5
+            if inst.cursorHoverElapsed >= hoverThreshold {
                 inst.cursorHoverElapsed = 0
-                inst.shyCooldown = 12.0
-                if Double.random(in: 0...1) < 0.45 && (floorMaxX - floorMinX) > 130 {
-                    let awayRight = (dx < 0 && (floorMaxX - inst.position.x) > 85) || (inst.position.x - floorMinX) < 85
-                    let scootDist = CGFloat.random(in: 90...140)
+                inst.shyCooldown = (inst.perchedTextLine != nil) ? 6.0 : 12.0
+                if (inst.perchedTextLine != nil || Double.random(in: 0...1) < 0.45) && (floorMaxX - floorMinX) > 100 {
+                    let awayRight = (dx < 0 && (floorMaxX - inst.position.x) > 70) || (inst.position.x - floorMinX) < 70
+                    let scootDist = CGFloat.random(in: 75...135)
                     let target = awayRight
                         ? min(floorMaxX, inst.position.x + scootDist)
                         : max(floorMinX, inst.position.x - scootDist)
                     inst.triggerSquish(duration: 0.18, amplitude: 0.14)
                     inst.routine = .shyScoot(targetX: target, lookBackRight: !awayRight)
+                } else if let textSurface = inst.perchedTextLine {
+                    // Short text line with no horizontal scoot room: hop down politely so the user can click the text!
+                    inst.ignoredTextLineID = textSurface.id
+                    inst.ignoredTextLineTimer = 2.0
+                    inst.perchedTextLine = nil
+                    inst.velocity = CGVector(dx: dx < 0 ? 52 : -52, dy: 85)
                 }
             }
         } else {
@@ -1983,6 +2614,7 @@ public final class DesktopStageController {
                 characterID: inst.characterID,
                 gripStyle: activeGrip,
                 iconImage: carried.iconImage,
+                iconAspectRatio: carried.iconAspectRatio,
                 labelText: carried.showsFinderLabelPill ? carried.title : nil,
                 facingRight: inst.facingRight,
                 bobPhase: inst.frameCursor
@@ -2007,17 +2639,21 @@ public final class DesktopStageController {
         inst.panel.canvasView.onDragBegan = { [weak self, weak inst] screenPt in
             guard let self, let inst else { return }
             inst.isDragging = true
-            inst.perchedWindowID = nil
+            inst.clearAllPerches()
+            inst.isUserDropFall = false
+            inst.ignoredTextLineID = nil
+            self.requestImmediateTextLineScan()
             inst.pendingDockLoot = nil
             inst.pendingDockSeamAnchor = nil
             inst.pendingLiveDockTile = nil
             inst.pendingRealDesktopItem = nil
+            inst.pendingTextToken = nil
             // Immediately detach from any wall climb/peek/slide, flight, or Dock routine when grabbed!
             switch inst.routine {
             case .wallClimb, .wallPeek, .wallSlide:
                 inst.wallClimbCooldown = Double.random(in: 20.0...34.0)
                 inst.routine = .cozySit(remaining: 2.0)
-            case .parachuteDrop, .propellerFlight, .digDock, .pluckDockIcon, .approachDockSlot:
+            case .parachuteDrop, .propellerFlight, .digDock, .pluckDockIcon, .approachDockSlot, .approachTextToken, .pluckTextToken:
                 inst.routine = .cozySit(remaining: 2.0)
             default:
                 break
@@ -2064,9 +2700,10 @@ public final class DesktopStageController {
         inst.panel.canvasView.onDragEnded = { [weak self, weak inst] screenPt in
             guard let self, let inst else { return }
             inst.isDragging = false
+            inst.isUserDropFall = true
             // Guarantee ALL wall/flight/Dock routines are cleared so airborne gravity always drops the pup!
             switch inst.routine {
-            case .wallClimb, .wallPeek, .wallSlide, .parachuteDrop, .propellerFlight, .digDock, .pluckDockIcon, .approachDockSlot:
+            case .wallClimb, .wallPeek, .wallSlide, .parachuteDrop, .propellerFlight, .digDock, .pluckDockIcon, .approachDockSlot, .approachTextToken, .pluckTextToken:
                 inst.routine = .cozySit(remaining: 2.2)
             default:
                 break
@@ -2237,14 +2874,19 @@ public final class DesktopStageController {
 
     private func handleSpaceOrDisplayTransition() {
         guard spaceConfiguration.isEnabled else { return }
+        recallAllPluckedTextTokens(instantUnmask: true)
         cachedPlayfields = DockAndScreenLayout.allResolvedPlayfields()
+        cachedTextLines.removeAll()
+        requestImmediateTextLineScan()
         let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
         for instID in orderedInstanceIDs {
             guard let inst = instances[instID] else { continue }
             let pf = DockAndScreenLayout.playfield(containing: inst.position, from: cachedPlayfields)
             let walkable = pf.walkableFrame
             let floorY = walkable.minY - PupCanvasView.bottomPadding
-            inst.perchedWindowID = nil
+            inst.clearAllPerches()
+            inst.windowPerchCheckTimer = Double.random(in: 1.5...4.5)
+            inst.anticsCooldown = min(inst.anticsCooldown, Double.random(in: 2.8...7.0))
             inst.position.x = min(max(walkable.minX, inst.position.x), max(walkable.minX, walkable.maxX - panelSize.width))
             inst.position.y = max(floorY, min(inst.position.y, walkable.maxY - panelSize.height))
             inst.panel.setFrameOrigin(inst.position)
