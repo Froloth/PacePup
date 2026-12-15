@@ -128,6 +128,11 @@ public final class DesktopStageController {
         self.spaceConfiguration = configuration
         self.cachedDockRects = DockAndScreenLayout.liveDockRectsInAppKit()
         self.cachedPlayfields = DockAndScreenLayout.allResolvedPlayfields()
+        self.lootStage.onItemFinishedReturning = { item in
+            if item.kind == .dockApp {
+                RealDesktopAndDockBridge.shared.restorePluckedDockTilesIfAny()
+            }
+        }
         installSystemObservers()
         installMouseHitTestMonitors()
         setActiveCharacters(initialCharacterIDs)
@@ -591,15 +596,8 @@ public final class DesktopStageController {
             return
         }
 
-        // 2. Plucked real Dock app: place a real clickable symlink on `~/Desktop` at `dropCenterPt` + stashed visual badge!
-        if item.kind == .dockApp, let appPath = item.pluckedDockAppPath {
-            RealDesktopAndDockBridge.shared.dropPluckedDockAppOnRealDesktop(
-                appPath: appPath,
-                title: item.title,
-                atAppKitPoint: dropCenterPt
-            )
-        }
-
+        // 2. Plucked/dug Dock app or treasure: render clean floating icon prop (no Finder symlink shortcut arrow!)
+        //    which automatically boings back to the Dock (and restores any plucked Dock tile) after 20s or on click.
         lootStage.stashLootOnDesktop(
             item,
             at: CGPoint(x: dropCenterPt.x - 41, y: max(16, inst.position.y + 4)),

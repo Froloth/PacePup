@@ -280,14 +280,49 @@ public final class RealDesktopAndDockBridge {
 
     // MARK: - 3. Real `~/Desktop` File Discovery, Pickup (Hide), and Physical Drop (Move)
 
+    /// Restores any plucked Dock tiles back into `com.apple.dock` at their exact original indices
+    /// when a stashed Dock icon finishes boinging back into the Dock.
+    public func restorePluckedDockTilesIfAny() {
+        guard !journal.pluckedDockTiles.isEmpty else { return }
+        if let dockDefaults = UserDefaults(suiteName: "com.apple.dock"),
+           var apps = dockDefaults.array(forKey: "persistent-apps") as? [[String: Any]] {
+            var didChange = false
+            for rec in journal.pluckedDockTiles.reversed() {
+                guard let data = Data(base64Encoded: rec.plistEntryBase64),
+                      let dict = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any] else {
+                    continue
+                }
+                let exists = apps.contains { existing in
+                    ((existing["tile-data"] as? [String: Any])?["file-label"] as? String) == rec.title
+                }
+                if !exists {
+                    let insertIdx = min(apps.count, max(0, rec.originalIndex))
+                    apps.insert(dict, at: insertIdx)
+                    didChange = true
+                }
+            }
+            if didChange {
+                CFPreferencesSetAppValue("persistent-apps" as CFString, apps as CFPropertyList, "com.apple.dock" as CFString)
+                CFPreferencesAppSynchronize("com.apple.dock" as CFString)
+                restartDockProcessAsync()
+            }
+        }
+        journal.pluckedDockTiles.removeAll()
+        saveJournal()
+    }
+
     public func availableRealDesktopItems() -> [RealDesktopIconItem] {
         let now = ProcessInfo.processInfo.systemUptime
         if (now - lastDesktopScanTime) > 12.0 {
             refreshRealDesktopItemsAsync()
         }
-        // Filter out files currently hidden/carried in a pup's mouth
+        // Filter out hidden items and any temporary symlinks so pups only interact with genuine user Desktop items
         return cachedDesktopItems.filter { item in
             guard FileManager.default.fileExists(atPath: item.fullPath) else { return false }
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: item.fullPath),
+               (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+                return false
+            }
             let vals = try? URL(fileURLWithPath: item.fullPath).resourceValues(forKeys: [.isHiddenKey])
             return !(vals?.isHidden ?? false)
         }

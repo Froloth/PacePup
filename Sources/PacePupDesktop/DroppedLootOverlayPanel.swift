@@ -154,42 +154,13 @@ public final class DesktopLootStageManager {
     }
     private var ghostSlots: [GhostSlot] = []
 
+    public var onItemFinishedReturning: ((CarriedLootItem) -> Void)?
+
     public init() {}
 
     public func showDockPluckedGhost(at seamPoint: CGPoint, edge: DockPlacement, label: String) {
-        if ghostSlots.count >= 2, let oldest = ghostSlots.first {
-            oldest.panel.orderOut(nil)
-            ghostSlots.removeFirst()
-        }
-        let size = CGSize(width: 50, height: 50)
-        let origin: CGPoint = switch edge {
-        case .bottom, .hiddenOrNone:
-            CGPoint(x: seamPoint.x - size.width * 0.5, y: seamPoint.y - size.height * 0.55)
-        case .left:
-            CGPoint(x: seamPoint.x - size.width * 0.45, y: seamPoint.y - size.height * 0.5)
-        case .right:
-            CGPoint(x: seamPoint.x - size.width * 0.55, y: seamPoint.y - size.height * 0.5)
-        }
-
-        let panel = NSPanel(
-            contentRect: NSRect(origin: origin, size: size),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.hidesOnDeactivate = false
-        panel.level = PupCompanionPanel.companionWindowLevel
-        panel.ignoresMouseEvents = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-
-        let view = DockEmptySlotGhostView(frame: NSRect(origin: .zero, size: size))
-        view.label = label
-        panel.contentView = view
-        panel.orderFrontRegardless()
-        ghostSlots.append(GhostSlot(id: UUID(), panel: panel, view: view, remaining: 6.5))
+        // Removed floating dashed rectangle overlay: real Dock tiles already shift cleanly on pluck,
+        // and a border-straddling dashed box looks like a stray UI selection artifact.
     }
 
     public func stashLootOnDesktop(
@@ -201,7 +172,7 @@ public final class DesktopLootStageManager {
             beginReturningEntry(oldest)
         }
 
-        let entry = StashedDesktopLootEntry(item: item, position: screenOrigin, lifetime: 26.0)
+        let entry = StashedDesktopLootEntry(item: item, position: screenOrigin, lifetime: 20.0)
         entry.canvas.onClicked = { [weak self, weak entry] in
             guard let self, let entry else { return }
             self.beginReturningEntry(entry)
@@ -317,8 +288,10 @@ public final class DesktopLootStageManager {
                 entry.panel.setFrameOrigin(entry.position)
                 entry.canvas.scaleProgress = CGFloat(max(0.25, 1.0 - t * 0.55))
                 if t >= 1.0 {
+                    let finishedItem = entry.item
                     entry.panel.orderOut(nil)
                     stashedEntries.remove(at: eIdx)
+                    onItemFinishedReturning?(finishedItem)
                 }
             } else {
                 entry.remainingLifetime -= dt
