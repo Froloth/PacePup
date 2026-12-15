@@ -1,0 +1,2041 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import PacePupPackKit
+
+@MainActor
+final class LivePupInstance {
+    let instanceID: String
+    let characterID: String
+    var pack: LoadedCharacterPack
+    let panel: PupCompanionPanel
+
+    var position: CGPoint
+    var velocity: CGVector = .zero
+    var facingRight: Bool = true
+
+    // Drag & pendulum physics
+    var isDragging: Bool = false
+    var dragSamples: [(time: TimeInterval, point: CGPoint)] = []
+    var lastDragPoint: CGPoint = .zero
+    var pendulumAngle: CGFloat = 0
+    var pendulumAngularVelocity: CGFloat = 0
+
+    // Spring landing squish
+    var squishElapsed: Double = 0
+    var squishDuration: Double = 0
+    var squishAmplitude: CGFloat = 0.18
+
+    // Autonomous organic routines
+    var routine: PupRoutine
+    var burstCooldown: Double = 0
+    var bumpCooldown: Double = 0
+    var windowPerchCheckTimer: Double = 14.0
+    var perchedWindowID: Int?
+    var perchedWindowLastMinX: CGFloat = 0
+    var perchedWindowLastTopY: CGFloat = 0
+    var perchRemaining: Double = 0
+
+    // Cursor curiosity, shyness, and orbit-dizzy tracking
+    var cursorHoverElapsed: Double = 0
+    var cursorLookDelay: Double = 0
+    var shyCooldown: Double = 0
+    var lastOrbitAngle: Double?
+    var accumulatedOrbitRadians: Double = 0
+    var dizzyCooldown: Double = 0
+
+    // Animation cursors
+    var currentAnimation: CharacterAnimationKind = .dangle
+    var frameCursor: Double = 0
+    var vitalPhase: Double = 0
+
+    // Playful antics: propeller flight, Dock digging/plucking, and carried icons
+    var anticsCooldown: Double = 7.0
+    var propellerRotorAngle: CGFloat = 0
+    var carriedLoot: CarriedLootItem?
+    var carriedLootRemaining: Double = 0
+    var pendingDockLoot: CarriedLootItem?
+    var pendingDockSeamAnchor: CGPoint?
+
+    init(
+        instanceID: String,
+        pack: LoadedCharacterPack,
+        initialPosition: CGPoint,
+        panelSize: CGSize,
+        spritePoints: CGFloat,
+        initialRoutine: PupRoutine
+    ) {
+        self.instanceID = instanceID
+        self.characterID = pack.id
+        self.pack = pack
+        self.position = initialPosition
+        self.routine = initialRoutine
+        let rect = NSRect(origin: initialPosition, size: panelSize)
+        self.panel = PupCompanionPanel(contentRect: rect)
+        self.panel.title = "PacePup-\(instanceID)"
+        self.panel.canvasView.spriteSizePoints = spritePoints
+    }
+
+    func triggerSquish(duration: Double = 0.34, amplitude: CGFloat = 0.18) {
+        squishElapsed = 0
+        squishDuration = duration
+        squishAmplitude = amplitude
+    }
+}
+
+@MainActor
+public final class DesktopStageController {
+    public static let maxLiveInstances = 16
+
+    private let packRepository: CharacterPackRepository
+    private var instances: [String: LivePupInstance] = [:]
+    private var orderedInstanceIDs: [String] = []
+    private var nextInstanceSerial: Int = 1
+
+    private var tickTimer: Timer?
+    private var lastTickTime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    private var rng = SystemRandomNumberGenerator()
+
+    private var cachedPlayfields: [ResolvedScreenPlayfield] = []
+    private var cachedDockRects: [CGRect] = []
+    private var playfieldScanCooldown: Double = 0
+    private var cachedWindows: [PerchableWindowSurface] = []
+    private var windowScanCooldown: Double = 0.8
+
+    private let lootCatalog = DockAndDesktopLootCatalog()
+    private let lootStage = DesktopLootStageManager()
+
+    public private(set) var spaceConfiguration: DesktopSpaceConfiguration
+    public private(set) var latestVitalInput: DesktopVitalInput = .init()
+    public var onPetInteraction: ((String) -> Void)?
+    /// Parameters: `(instanceID, characterID)`
+    public var contextMenuBuilder: ((String, String) -> NSMenu?)?
+
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var appObservers: [NSObjectProtocol] = []
+    private var globalMouseMonitor: Any?
+    private var localMouseMonitor: Any?
+
+    public init(
+        packRepository: CharacterPackRepository,
+        configuration: DesktopSpaceConfiguration = .init(),
+        initialCharacterIDs: [String] = ["boksili", "leo", "pipo", "momo"]
+    ) {
+        self.packRepository = packRepository
+        self.spaceConfiguration = configuration
+        self.cachedDockRects = DockAndScreenLayout.liveDockRectsInAppKit()
+        self.cachedPlayfields = DockAndScreenLayout.allResolvedPlayfields()
+        installSystemObservers()
+        installMouseHitTestMonitors()
+        setActiveCharacters(initialCharacterIDs)
+        updateTickLoopState()
+    }
+
+    /// Unique character IDs currently present on the desktop.
+    public var activeCharacterIDs: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for instID in orderedInstanceIDs {
+            if let charID = instances[instID]?.characterID, seen.insert(charID).inserted {
+                result.append(charID)
+            }
+        }
+        return result
+    }
+
+    public var liveInstanceCount: Int {
+        orderedInstanceIDs.count
+    }
+
+    public struct PanelDiagnostic: Codable, Sendable, Equatable {
+        public var instanceID: String
+        public var characterID: String
+        public var windowNumber: Int
+        public var frameOriginX: Double
+        public var frameOriginY: Double
+        public var width: Double
+        public var height: Double
+        public var isVisible: Bool
+        public var windowLevel: Int
+        public var canJoinAllSpaces: Bool
+        public var fullScreenAuxiliary: Bool
+        public var ignoresMouseEvents: Bool
+        public var dockPlacement: String
+        public var dockAutoHidden: Bool
+    }
+
+    public func panelDiagnostics() -> [PanelDiagnostic] {
+        let playfields = cachedPlayfields.isEmpty ? DockAndScreenLayout.allResolvedPlayfields() : cachedPlayfields
+        return orderedInstanceIDs.compactMap { instID in
+            guard let inst = instances[instID] else { return nil }
+            let p = inst.panel
+            let pf = DockAndScreenLayout.playfield(
+                containing: CGPoint(x: p.frame.midX, y: p.frame.midY),
+                from: playfields
+            )
+            return PanelDiagnostic(
+                instanceID: inst.instanceID,
+                characterID: inst.characterID,
+                windowNumber: p.windowNumber,
+                frameOriginX: p.frame.origin.x,
+                frameOriginY: p.frame.origin.y,
+                width: p.frame.size.width,
+                height: p.frame.size.height,
+                isVisible: p.isVisible,
+                windowLevel: p.level.rawValue,
+                canJoinAllSpaces: p.collectionBehavior.contains(.canJoinAllSpaces),
+                fullScreenAuxiliary: p.collectionBehavior.contains(.fullScreenAuxiliary),
+                ignoresMouseEvents: p.ignoresMouseEvents,
+                dockPlacement: pf.dockPlacement.rawValue,
+                dockAutoHidden: pf.isDockAutoHidden
+            )
+        }
+    }
+
+    public func reloadPacks() {
+        packRepository.reload()
+        for instID in orderedInstanceIDs {
+            if let inst = instances[instID],
+               let refreshed = packRepository.pack(id: inst.characterID) {
+                inst.pack = refreshed
+                renderInstanceFrame(inst, transform: inst.panel.canvasView.poseTransform)
+            }
+        }
+    }
+
+    /// Synchronizes the baseline set of characters on screen. Newly added characters parachute in from the top!
+    public func setActiveCharacters(_ characterIDs: [String]) {
+        let normalized = characterIDs.isEmpty
+            ? ["boksili"]
+            : (Array(NSOrderedSet(array: characterIDs)) as? [String] ?? ["boksili"])
+
+        // Remove any instances whose characterID is no longer in normalized
+        for instID in orderedInstanceIDs {
+            if let inst = instances[instID], !normalized.contains(inst.characterID) {
+                inst.panel.orderOut(nil)
+                instances.removeValue(forKey: instID)
+            }
+        }
+        orderedInstanceIDs.removeAll { instances[$0] == nil }
+
+        let existingCharIDs = Set(orderedInstanceIDs.compactMap { instances[$0]?.characterID })
+        let toSpawn = normalized.filter { !existingCharIDs.contains($0) }
+
+        let playfield = primaryActivePlayfield()
+        let walkable = playfield.walkableFrame
+        let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
+
+        for (offset, charID) in toSpawn.enumerated() {
+            let slotCount = max(1, toSpawn.count)
+            let columnWidth = walkable.width / CGFloat(slotCount)
+            let centerX = walkable.minX + columnWidth * (CGFloat(offset) + 0.5) - panelSize.width * 0.5
+            let jitter = CGFloat.random(in: -24...24)
+            let spawnX = min(
+                walkable.maxX - panelSize.width - 8,
+                max(walkable.minX + 8, centerX + jitter)
+            )
+            let spawnY = max(walkable.minY + 120, walkable.maxY - panelSize.height - 4)
+            spawnInstance(
+                characterID: charID,
+                at: CGPoint(x: spawnX, y: spawnY),
+                releaseDelay: Double(offset) * 0.32
+            )
+        }
+
+        for instID in orderedInstanceIDs {
+            if let inst = instances[instID] {
+                inst.panel.applySpaceConfiguration(spaceConfiguration)
+                if spaceConfiguration.isEnabled {
+                    inst.panel.orderFrontRegardless()
+                } else {
+                    inst.panel.orderOut(nil)
+                }
+            }
+        }
+        updateTickLoopState()
+    }
+
+    /// Spawns an additional friend parachuting down from a random X at the top of the active screen (up to 16).
+    @discardableResult
+    public func spawnExtraFriend(characterID: String? = nil) -> String? {
+        guard orderedInstanceIDs.count < Self.maxLiveInstances else { return nil }
+        let allPacks = packRepository.allPacks
+        guard !allPacks.isEmpty else { return nil }
+
+        let chosenID: String
+        if let requested = characterID, packRepository.pack(id: requested) != nil {
+            chosenID = requested
+        } else {
+            chosenID = allPacks.randomElement()?.id ?? "boksili"
+        }
+
+        let walkable = primaryActivePlayfield().walkableFrame
+        let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
+        let minX = walkable.minX + 20
+        let maxX = max(minX + 1, walkable.maxX - panelSize.width - 20)
+        let spawnX = CGFloat.random(in: minX...maxX)
+        let spawnY = max(walkable.minY + 140, walkable.maxY - panelSize.height - 4)
+
+        if !spaceConfiguration.isEnabled {
+            spaceConfiguration.isEnabled = true
+        }
+        return spawnInstance(
+            characterID: chosenID,
+            at: CGPoint(x: spawnX, y: spawnY),
+            releaseDelay: 0.05
+        )
+    }
+
+    /// Dismisses one specific pup instance ("이 친구 보내기") if more than one pup is active.
+    public func dismissInstance(_ instanceID: String) {
+        guard orderedInstanceIDs.count > 1,
+              let inst = instances.removeValue(forKey: instanceID) else { return }
+        inst.panel.orderOut(nil)
+        orderedInstanceIDs.removeAll { $0 == instanceID }
+        updateTickLoopState()
+    }
+
+    /// Lifts all active pups to the top of their screen so they parachute down together!
+    public func parachuteDropAll() {
+        let walkable = primaryActivePlayfield().walkableFrame
+        let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
+        let count = max(1, orderedInstanceIDs.count)
+        let columnWidth = walkable.width / CGFloat(count)
+
+        for (idx, instID) in orderedInstanceIDs.enumerated() {
+            guard let inst = instances[instID] else { continue }
+            inst.perchedWindowID = nil
+            inst.velocity = .zero
+            let colCenter = walkable.minX + columnWidth * (CGFloat(idx) + 0.5) - panelSize.width * 0.5
+            let x = min(
+                walkable.maxX - panelSize.width - 8,
+                max(walkable.minX + 8, colCenter + CGFloat.random(in: -18...18))
+            )
+            let y = max(walkable.minY + 160, walkable.maxY - panelSize.height - 4)
+            inst.position = CGPoint(x: x, y: y)
+            inst.routine = .parachuteDrop(
+                releaseDelay: Double(idx) * 0.24,
+                deployProgress: 0.35,
+                swaySeed: Double.random(in: 0...(2 * .pi))
+            )
+            inst.panel.setFrameOrigin(inst.position)
+            if spaceConfiguration.isEnabled {
+                inst.panel.orderFrontRegardless()
+            }
+        }
+    }
+
+    @discardableResult
+    private func spawnInstance(
+        characterID: String,
+        at origin: CGPoint,
+        releaseDelay: Double
+    ) -> String? {
+        guard let pack = packRepository.pack(id: characterID) else { return nil }
+        let (panelSize, spritePts) = panelDimensions(for: spaceConfiguration.pupScale)
+        let instID = "\(characterID)-\(nextInstanceSerial)"
+        nextInstanceSerial += 1
+
+        let initialRoutine = PupRoutine.parachuteDrop(
+            releaseDelay: releaseDelay,
+            deployProgress: 0.35,
+            swaySeed: Double.random(in: 0...(2 * .pi))
+        )
+        let instance = LivePupInstance(
+            instanceID: instID,
+            pack: pack,
+            initialPosition: origin,
+            panelSize: panelSize,
+            spritePoints: spritePts,
+            initialRoutine: initialRoutine
+        )
+        instance.facingRight = Bool.random()
+        instance.vitalPhase = Double.random(in: 0...10)
+        instance.windowPerchCheckTimer = Double.random(in: 12.0...28.0)
+        instance.anticsCooldown = Double.random(in: 5.0...16.0)
+        wireMouseHandlers(for: instance)
+        instance.panel.applySpaceConfiguration(spaceConfiguration)
+        renderInstanceFrame(
+            instance,
+            transform: PupPoseTransform(
+                showsParachute: releaseDelay <= 0.05,
+                parachuteDeployProgress: 0.5,
+                accentHex: pack.manifest.palette.accentHex
+            )
+        )
+        if spaceConfiguration.isEnabled {
+            instance.panel.orderFrontRegardless()
+        }
+        instances[instID] = instance
+        orderedInstanceIDs.append(instID)
+        updateTickLoopState()
+        return instID
+    }
+
+    public func toggleCharacter(_ characterID: String) {
+        let present = activeCharacterIDs.contains(characterID)
+        if present {
+            guard activeCharacterIDs.count > 1 else { return }
+            setActiveCharacters(activeCharacterIDs.filter { $0 != characterID })
+        } else {
+            setActiveCharacters(activeCharacterIDs + [characterID])
+        }
+    }
+
+    public func applySpaceConfiguration(_ config: DesktopSpaceConfiguration) {
+        self.spaceConfiguration = config
+        let (panelSize, spritePts) = panelDimensions(for: config.pupScale)
+        cachedDockRects = DockAndScreenLayout.liveDockRectsInAppKit()
+        cachedPlayfields = DockAndScreenLayout.allResolvedPlayfields()
+
+        for instID in orderedInstanceIDs {
+            guard let inst = instances[instID] else { continue }
+            let pf = DockAndScreenLayout.playfield(containing: inst.position, from: cachedPlayfields)
+            let bounds = pf.walkableFrame
+            let floorY = bounds.minY - PupCanvasView.bottomPadding
+
+            inst.panel.canvasView.spriteSizePoints = spritePts
+            inst.position.x = min(max(bounds.minX, inst.position.x), max(bounds.minX, bounds.maxX - panelSize.width))
+            inst.position.y = max(floorY, min(inst.position.y, bounds.maxY - panelSize.height))
+            inst.panel.setFrame(NSRect(origin: inst.position, size: panelSize), display: true)
+            inst.panel.applySpaceConfiguration(config)
+            renderInstanceFrame(inst, transform: inst.panel.canvasView.poseTransform)
+            if config.isEnabled {
+                inst.panel.orderFrontRegardless()
+            } else {
+                inst.panel.orderOut(nil)
+            }
+        }
+        lootStage.applySpaceConfiguration(config)
+        refreshAllPanelHitMasks(atScreenPoint: NSEvent.mouseLocation)
+        updateTickLoopState()
+    }
+
+    public func updateVitalInput(_ input: DesktopVitalInput) {
+        let prevMode = latestVitalInput.mode
+        latestVitalInput = input
+
+        if input.mode != prevMode {
+            for instID in orderedInstanceIDs {
+                guard let inst = instances[instID], !inst.isDragging else { continue }
+                if case .parachuteDrop = inst.routine { continue }
+                if input.mode == .feverish {
+                    inst.routine = .feverRest(remaining: Double.random(in: 3.0...5.5), trudgeTargetX: nil)
+                } else if input.mode == .networkSprint, inst.burstCooldown <= 0 {
+                    if case .cozySit(let rem) = inst.routine, rem > 1.2 {
+                        inst.routine = .cozySit(remaining: 0.25)
+                    }
+                }
+            }
+        }
+    }
+
+    public func summonAllToCenter(greeting: String? = nil) {
+        parachuteDropAll()
+    }
+
+    // MARK: - Playful Antics Manual & Autonomous Triggers
+
+    /// Launches one pup (or a random active pup) on an aerial propeller flight, optionally swooping up a Desktop icon!
+    public func triggerPropellerFlight(instanceID: String? = nil, snatchDesktopIcon: Bool = true) {
+        guard let inst = pickTargetInstance(preferredID: instanceID) else { return }
+        let pf = DockAndScreenLayout.playfield(containing: inst.position, from: cachedPlayfields.isEmpty ? DockAndScreenLayout.allResolvedPlayfields() : cachedPlayfields)
+        let walkable = pf.walkableFrame
+        let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
+        let minX = walkable.minX + 20
+        let maxX = max(minX + 10, walkable.maxX - panelSize.width - 20)
+        let minY = walkable.minY + 120
+        let maxY = max(minY + 20, walkable.maxY - panelSize.height - 24)
+
+        inst.perchedWindowID = nil
+        inst.velocity = .zero
+        inst.routine = .propellerFlight(
+            elapsed: 0,
+            totalDuration: Double.random(in: 5.5...8.0),
+            targetX: CGFloat.random(in: minX...maxX),
+            targetY: CGFloat.random(in: minY...maxY),
+            snatchesDesktopIcon: snatchDesktopIcon && inst.carriedLoot == nil,
+            didSnatch: false
+        )
+        inst.anticsCooldown = 14.0
+    }
+
+    /// Sends one pup (or a random active pup) to a real Dock icon slot to dig or pluck an app icon!
+    public func triggerDockMischief(instanceID: String? = nil, preferPluck: Bool? = nil) {
+        guard let inst = pickTargetInstance(preferredID: instanceID) else { return }
+        if cachedPlayfields.isEmpty {
+            cachedPlayfields = DockAndScreenLayout.allResolvedPlayfields()
+        }
+        if cachedDockRects.isEmpty {
+            cachedDockRects = DockAndScreenLayout.liveDockRectsInAppKit()
+        }
+        let pf = DockAndScreenLayout.playfield(containing: inst.position, from: cachedPlayfields)
+        let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
+
+        let (entry, dockLoot) = lootCatalog.pickRandomDockLoot(dockReturnAnchor: nil, rng: &rng)
+        let slot = DockAndDesktopLootCatalog.resolveDockSlotTarget(
+            playfield: pf,
+            liveDockRects: cachedDockRects,
+            normalizedSlotT: entry.normalizedSlotT,
+            panelSize: panelSize
+        )
+
+        var anchoredLoot = dockLoot
+        anchoredLoot.dockReturnAnchor = slot.dockSeamAnchor
+
+        // Drop any currently held item onto the desktop first
+        if let existing = inst.carriedLoot {
+            stashPupCarriedLoot(inst, item: existing)
+        }
+
+        inst.perchedWindowID = nil
+        inst.velocity = .zero
+        inst.position = slot.pupOrigin
+        inst.pendingDockSeamAnchor = slot.dockSeamAnchor
+
+        let doPluck = preferPluck ?? Bool.random()
+        if doPluck {
+            inst.pendingDockLoot = anchoredLoot
+            inst.routine = .pluckDockIcon(elapsed: 0, totalDuration: 1.55, dockEdge: slot.dockEdge)
+        } else {
+            inst.pendingDockLoot = lootCatalog.pickDugUpDockPrize(dockReturnAnchor: slot.dockSeamAnchor, rng: &rng)
+            inst.routine = .digDock(elapsed: 0, totalDuration: 3.1, dockEdge: slot.dockEdge)
+        }
+        inst.anticsCooldown = 14.0
+        inst.panel.setFrameOrigin(inst.position)
+    }
+
+    /// Gives a pup a Finder-style Desktop icon in its mouth so it trots around (or flies) carrying it.
+    public func triggerCarryDesktopIcon(instanceID: String? = nil) {
+        guard let inst = pickTargetInstance(preferredID: instanceID) else { return }
+        if let existing = inst.carriedLoot {
+            stashPupCarriedLoot(inst, item: existing)
+        }
+        inst.carriedLoot = lootCatalog.pickRandomDesktopItemLoot(rng: &rng)
+        inst.carriedLootRemaining = Double.random(in: 12.0...18.0)
+        inst.triggerSquish(duration: 0.28, amplitude: 0.17)
+
+        let pf = DockAndScreenLayout.playfield(containing: inst.position, from: cachedPlayfields.isEmpty ? DockAndScreenLayout.allResolvedPlayfields() : cachedPlayfields)
+        let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
+        let floorMinX = pf.walkableFrame.minX - PupCanvasView.horizontalPadding * 0.5
+        let floorMaxX = max(floorMinX + 10, pf.walkableFrame.maxX - panelSize.width + PupCanvasView.horizontalPadding * 0.5)
+        let targetX = PupBehaviorPlanner.pickNearbyDestination(
+            from: inst.position.x,
+            minX: floorMinX,
+            maxX: floorMaxX,
+            minDist: 120,
+            maxDist: 320,
+            rng: &rng
+        )
+        inst.routine = .targetStroll(targetX: targetX, speedScale: 1.15, midHopAtDistance: 90)
+    }
+
+    /// Returns all carried and stashed icons back to the Dock / clears them immediately.
+    public func returnAllCarriedAndStashedLoot() {
+        for instID in orderedInstanceIDs {
+            guard let inst = instances[instID], let carried = inst.carriedLoot else { continue }
+            inst.carriedLoot = nil
+            inst.carriedLootRemaining = 0
+            lootStage.stashLootOnDesktop(
+                carried,
+                at: CGPoint(x: inst.position.x + 18, y: inst.position.y + 8),
+                spaceConfig: spaceConfiguration
+            )
+        }
+        lootStage.returnAllLootImmediately()
+    }
+
+    private func pickTargetInstance(preferredID: String?) -> LivePupInstance? {
+        if let id = preferredID, let found = instances[id] {
+            return found
+        }
+        if let randomID = orderedInstanceIDs.randomElement(), let found = instances[randomID] {
+            return found
+        }
+        return orderedInstanceIDs.first.flatMap { instances[$0] }
+    }
+
+    private func stashPupCarriedLoot(_ inst: LivePupInstance, item: CarriedLootItem) {
+        inst.carriedLoot = nil
+        inst.carriedLootRemaining = 0
+        let dir: CGFloat = inst.facingRight ? 1.0 : -1.0
+        let dropPt = CGPoint(
+            x: inst.position.x + 20 + dir * 24,
+            y: max(inst.position.y + 2, 16)
+        )
+        lootStage.stashLootOnDesktop(item, at: dropPt, spaceConfig: spaceConfiguration)
+    }
+
+    // MARK: - 30 Hz Simulation Loop
+
+    private func updateTickLoopState() {
+        if spaceConfiguration.isEnabled && !orderedInstanceIDs.isEmpty {
+            guard tickTimer == nil else { return }
+            lastTickTime = ProcessInfo.processInfo.systemUptime
+            let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.stepSimulation()
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            tickTimer = timer
+        } else {
+            tickTimer?.invalidate()
+            tickTimer = nil
+        }
+    }
+
+    private func stepSimulation() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = min(0.08, max(0.001, now - lastTickTime))
+        lastTickTime = now
+
+        let (panelSize, spritePts) = panelDimensions(for: spaceConfiguration.pupScale)
+
+        // Refresh Dock geometry (bottom/left/right/auto-hide slide-out) every 0.45s
+        playfieldScanCooldown -= dt
+        if playfieldScanCooldown <= 0 || cachedPlayfields.isEmpty {
+            playfieldScanCooldown = 0.45
+            cachedDockRects = DockAndScreenLayout.liveDockRectsInAppKit()
+            cachedPlayfields = DockAndScreenLayout.allResolvedPlayfields()
+        }
+
+        lootStage.step(dt: dt)
+
+        // Refresh open window title bars every 2.8s
+        windowScanCooldown -= dt
+        if windowScanCooldown <= 0 {
+            windowScanCooldown = 2.8
+            let unionWalkable = cachedPlayfields.reduce(cachedPlayfields[0].walkableFrame) { $0.union($1.walkableFrame) }
+            cachedWindows = DesktopWindowScanner.scanPerchableWindows(
+                within: unionWalkable,
+                pupWidth: spritePts
+            )
+        }
+
+        // True macOS HID idle seconds across mouse and keyboard (`~0` = kCGAnyInputEventType)
+        let userIdleSeconds = Self.secondsSinceAnyUserHIDInput()
+        let mouseScreenPt = NSEvent.mouseLocation
+
+        for instID in orderedInstanceIDs {
+            guard let inst = instances[instID] else { continue }
+
+            let pupMid = CGPoint(
+                x: inst.position.x + panelSize.width * 0.5,
+                y: inst.position.y + panelSize.height * 0.35
+            )
+            let playfield = DockAndScreenLayout.playfield(containing: pupMid, from: cachedPlayfields)
+            let walkable = playfield.walkableFrame
+            let mainFloorY = walkable.minY - PupCanvasView.bottomPadding
+            let screenMinX = walkable.minX - PupCanvasView.horizontalPadding * 0.5
+            let screenMaxX = max(screenMinX, walkable.maxX - panelSize.width + PupCanvasView.horizontalPadding * 0.5)
+            let screenMaxY = max(mainFloorY + 40, walkable.maxY - panelSize.height + 8)
+
+            inst.vitalPhase = (inst.vitalPhase + dt * (0.85 + latestVitalInput.feverLevel * 1.1))
+                .truncatingRemainder(dividingBy: 1000.0)
+            inst.burstCooldown = max(0, inst.burstCooldown - dt)
+            inst.bumpCooldown = max(0, inst.bumpCooldown - dt)
+            inst.shyCooldown = max(0, inst.shyCooldown - dt)
+            inst.dizzyCooldown = max(0, inst.dizzyCooldown - dt)
+            inst.anticsCooldown = max(0, inst.anticsCooldown - dt)
+
+            // Count down carried loot lifetime and stash gently onto desktop when finished carrying
+            if let carried = inst.carriedLoot {
+                inst.carriedLootRemaining -= dt
+                let inAirOrSpecial: Bool = switch inst.routine {
+                case .propellerFlight, .parachuteDrop, .digDock, .pluckDockIcon:
+                    true
+                default:
+                    inst.isDragging
+                }
+                if inst.carriedLootRemaining <= 0 && !inAirOrSpecial {
+                    stashPupCarriedLoot(inst, item: carried)
+                    inst.triggerSquish(duration: 0.24, amplitude: 0.13)
+                }
+            }
+
+            var transform = PupPoseTransform(accentHex: inst.pack.manifest.palette.accentHex)
+
+            if inst.squishDuration > 0 {
+                inst.squishElapsed += dt
+                if inst.squishElapsed >= inst.squishDuration {
+                    inst.squishDuration = 0
+                } else {
+                    let s = PupBehaviorPlanner.squishScales(
+                        progress: inst.squishElapsed / inst.squishDuration,
+                        amplitude: inst.squishAmplitude
+                    )
+                    transform.scaleX = s.sx
+                    transform.scaleY = s.sy
+                }
+            }
+
+            // 1. Mouse Dragging
+            if inst.isDragging {
+                inst.currentAnimation = .dangle
+                inst.frameCursor += dt * 4.2
+                let swayTarget = sin(CGFloat(inst.vitalPhase) * 3.4) * 4.5
+                inst.pendulumAngularVelocity += (swayTarget - inst.pendulumAngle) * 45.0 * CGFloat(dt)
+                inst.pendulumAngularVelocity *= pow(0.04, CGFloat(dt))
+                inst.pendulumAngle = max(-34, min(34, inst.pendulumAngle + inst.pendulumAngularVelocity * CGFloat(dt)))
+
+                transform.rotationDegrees = inst.pendulumAngle
+                transform.pivotsFromTop = true
+                renderInstanceFrame(inst, transform: transform)
+                continue
+            } else if abs(inst.pendulumAngle) > 0.2 {
+                inst.pendulumAngle *= pow(0.01, CGFloat(dt))
+                if abs(inst.pendulumAngle) <= 0.2 { inst.pendulumAngle = 0 }
+            }
+
+            // 2. Parachute Descent Mode!
+            if case .parachuteDrop(let releaseDelay, let deploy, let swaySeed) = inst.routine {
+                if releaseDelay > 0 {
+                    inst.routine = .parachuteDrop(
+                        releaseDelay: releaseDelay - dt,
+                        deployProgress: deploy,
+                        swaySeed: swaySeed
+                    )
+                    continue
+                }
+
+                let nextDeploy = min(1.0, deploy + CGFloat(dt) * 3.4)
+                let previousY = inst.position.y
+                let descentSpeed: CGFloat = 82.0
+                let swayPhase = inst.vitalPhase * 2.3 + swaySeed
+                let breezeVx = CGFloat(cos(swayPhase)) * 34.0
+
+                inst.position.y -= descentSpeed * CGFloat(dt)
+                inst.position.x = min(max(screenMinX, inst.position.x + breezeVx * CGFloat(dt)), screenMaxX)
+                inst.facingRight = breezeVx >= 0
+                inst.currentAnimation = .dangle
+                inst.frameCursor += dt * 3.0
+
+                transform.showsParachute = true
+                transform.parachuteDeployProgress = nextDeploy
+                transform.rotationDegrees = CGFloat(sin(swayPhase)) * 9.5
+
+                // Check landing on an open window title bar during parachute glide!
+                var landedY: CGFloat?
+                let midX = inst.position.x + panelSize.width * 0.5
+                for surface in cachedWindows {
+                    let perchY = surface.topY - PupCanvasView.bottomPadding - 2
+                    if previousY >= perchY - 3,
+                       inst.position.y <= perchY + 5,
+                       midX >= surface.minX + 22,
+                       midX <= surface.maxX - 22 {
+                        inst.perchedWindowID = surface.id
+                        inst.perchedWindowLastMinX = surface.minX
+                        inst.perchedWindowLastTopY = surface.topY
+                        inst.perchRemaining = Double.random(in: 14.0...26.0)
+                        landedY = perchY
+                        break
+                    }
+                }
+                if landedY == nil && inst.position.y <= mainFloorY {
+                    landedY = mainFloorY
+                }
+
+                if let finalY = landedY {
+                    inst.position.y = finalY
+                    inst.velocity = .zero
+                    transform.showsParachute = false
+                    transform.rotationDegrees = 0
+                    inst.triggerSquish(duration: 0.36, amplitude: 0.20)
+                    inst.routine = .playfulHop(elapsed: 0, totalDuration: 0.46, hops: 1, driftVelocityX: 0)
+                } else {
+                    inst.routine = .parachuteDrop(
+                        releaseDelay: 0,
+                        deployProgress: nextDeploy,
+                        swaySeed: swaySeed
+                    )
+                }
+
+                inst.panel.setFrameOrigin(inst.position)
+                renderInstanceFrame(inst, transform: transform)
+                continue
+            }
+
+            // 2.5 Propeller Aerial Flight (+ Mid-Air Desktop Icon Swoop!)
+            if stepPropellerFlightIfNeeded(
+                inst,
+                dt: dt,
+                panelSize: panelSize,
+                mainFloorY: mainFloorY,
+                screenMinX: screenMinX,
+                screenMaxX: screenMaxX,
+                screenMaxY: screenMaxY,
+                transform: &transform
+            ) {
+                inst.panel.setFrameOrigin(inst.position)
+                renderInstanceFrame(inst, transform: transform)
+                continue
+            }
+
+            // 3. Resolve Active Support Floor (Dock / Screen Floor vs Open Window Title Bar)
+            var activeFloorY = mainFloorY
+            var activeMinX = screenMinX
+            var activeMaxX = screenMaxX
+
+            if let winID = inst.perchedWindowID {
+                if let surface = cachedWindows.first(where: { $0.id == winID }) {
+                    let dxWin = surface.minX - inst.perchedWindowLastMinX
+                    let dyWin = surface.topY - inst.perchedWindowLastTopY
+                    inst.position.x += dxWin
+                    inst.position.y += dyWin
+                    inst.perchedWindowLastMinX = surface.minX
+                    inst.perchedWindowLastTopY = surface.topY
+
+                    activeFloorY = surface.topY - PupCanvasView.bottomPadding - 2
+                    activeMinX = max(screenMinX, surface.minX - 6)
+                    activeMaxX = min(screenMaxX, surface.maxX - panelSize.width + 6)
+                    inst.perchRemaining -= dt
+
+                    if inst.perchRemaining <= 0 || activeMaxX < activeMinX {
+                        inst.perchedWindowID = nil
+                        if (inst.position.y - mainFloorY) > 150 {
+                            inst.routine = .parachuteDrop(
+                                releaseDelay: 0,
+                                deployProgress: 0.35,
+                                swaySeed: Double.random(in: 0...(2 * .pi))
+                            )
+                            continue
+                        } else {
+                            inst.velocity = CGVector(dx: inst.facingRight ? 55 : -55, dy: 120)
+                            activeFloorY = mainFloorY
+                            activeMinX = screenMinX
+                            activeMaxX = screenMaxX
+                        }
+                    }
+                } else {
+                    inst.perchedWindowID = nil
+                }
+            }
+
+            // If auto-hidden Dock popped up above the pup's feet, lift the pup smoothly onto the Dock shelf!
+            if inst.perchedWindowID == nil && inst.position.y < activeFloorY {
+                inst.position.y = min(activeFloorY, inst.position.y + 260.0 * CGFloat(dt))
+            }
+
+            // 4. Wall Climb / Wall Peek / Ceiling Walk / Wall Slide
+            if stepWallAndCeilingRoutinesIfNeeded(
+                inst,
+                dt: dt,
+                floorY: mainFloorY,
+                screenMinX: screenMinX,
+                screenMaxX: screenMaxX,
+                screenMaxY: screenMaxY,
+                transform: &transform
+            ) {
+                inst.panel.setFrameOrigin(inst.position)
+                renderInstanceFrame(inst, transform: transform)
+                continue
+            }
+
+            // 5. Airborne Gravity / Toss -> Automatic Parachute Deploy on High Drops!
+            if inst.position.y > activeFloorY + 1.5 || abs(inst.velocity.dy) > 1.0 {
+                // Deploy parachute automatically when falling downward from >= 145pt above floor!
+                if inst.velocity.dy <= -110 && (inst.position.y - activeFloorY) >= 145 {
+                    inst.velocity = .zero
+                    inst.routine = .parachuteDrop(
+                        releaseDelay: 0,
+                        deployProgress: 0.35,
+                        swaySeed: Double.random(in: 0...(2 * .pi))
+                    )
+                    continue
+                }
+
+                let previousY = inst.position.y
+                inst.velocity.dy -= 1480.0 * dt
+                inst.position.x += inst.velocity.dx * dt
+                inst.position.y += inst.velocity.dy * dt
+                inst.velocity.dx *= pow(0.35, dt)
+
+                if inst.position.x <= screenMinX {
+                    inst.position.x = screenMinX
+                    inst.velocity.dx = abs(inst.velocity.dx) * 0.45
+                    inst.facingRight = true
+                } else if inst.position.x >= screenMaxX {
+                    inst.position.x = screenMaxX
+                    inst.velocity.dx = -abs(inst.velocity.dx) * 0.45
+                    inst.facingRight = false
+                }
+                if inst.position.y >= screenMaxY {
+                    inst.position.y = screenMaxY
+                    inst.velocity.dy = -abs(inst.velocity.dy) * 0.25
+                }
+
+                if inst.perchedWindowID == nil && inst.velocity.dy < 0 {
+                    let midX = inst.position.x + panelSize.width * 0.5
+                    for surface in cachedWindows {
+                        let perchY = surface.topY - PupCanvasView.bottomPadding - 2
+                        if previousY >= perchY - 4,
+                           inst.position.y <= perchY + 6,
+                           midX >= surface.minX + 18,
+                           midX <= surface.maxX - 18 {
+                            inst.perchedWindowID = surface.id
+                            inst.perchedWindowLastMinX = surface.minX
+                            inst.perchedWindowLastTopY = surface.topY
+                            inst.perchRemaining = Double.random(in: 14.0...28.0)
+                            activeFloorY = perchY
+                            break
+                        }
+                    }
+                }
+
+                if inst.position.y <= activeFloorY {
+                    inst.position.y = activeFloorY
+                    let impactSpeed = abs(inst.velocity.dy)
+                    if impactSpeed > 320 {
+                        inst.velocity.dy = min(210, impactSpeed * 0.22)
+                        inst.triggerSquish(duration: 0.36, amplitude: 0.20)
+                    } else {
+                        inst.velocity = .zero
+                        inst.triggerSquish(duration: 0.30, amplitude: 0.14)
+                        transitionToNextRoutine(
+                            inst,
+                            floorMinX: activeMinX,
+                            floorMaxX: activeMaxX,
+                            floorY: activeFloorY,
+                            ceilingMaxY: screenMaxY
+                        )
+                    }
+                } else {
+                    transform.scaleX *= 0.96
+                    transform.scaleY *= 1.05
+                    transform.rotationDegrees = max(-22, min(22, -inst.velocity.dx * 0.03))
+                }
+
+                inst.currentAnimation = (inst.velocity.dy > 40) ? .happy : .dangle
+                inst.frameCursor += dt * 5.5
+                inst.panel.setFrameOrigin(inst.position)
+                renderInstanceFrame(inst, transform: transform)
+                continue
+            }
+
+            inst.position.y = activeFloorY
+            inst.position.x = min(max(activeMinX, inst.position.x), activeMaxX)
+
+            // 6. Spontaneous Window-Perch Leap (every ~20-40s!)
+            if inst.perchedWindowID == nil && latestVitalInput.mode != .feverish {
+                inst.windowPerchCheckTimer -= dt
+                if inst.windowPerchCheckTimer <= 0 {
+                    inst.windowPerchCheckTimer = Double.random(in: 20.0...42.0)
+                    let pupCenter = inst.position.x + panelSize.width * 0.5
+                    if let targetWin = cachedWindows.first(where: {
+                        pupCenter >= $0.minX + 20 && pupCenter <= $0.maxX - 20 && ($0.topY - mainFloorY) < 440
+                    }), Double.random(in: 0...1) < 0.52 {
+                        let climbDist = max(60, targetWin.topY - mainFloorY)
+                        inst.velocity = CGVector(dx: 0, dy: sqrt(2.0 * 1480.0 * climbDist) + 80.0)
+                        inst.triggerSquish(duration: 0.22, amplitude: 0.16)
+                        inst.position.y += 3
+                        continue
+                    }
+                }
+            }
+
+            // 7. True AFK Nap (only after 5 full minutes of zero mouse/keyboard input!)
+            if userIdleSeconds >= 300.0 && latestVitalInput.mode != .feverish {
+                if inst.routine != .afkNap {
+                    inst.routine = .afkNap
+                }
+            } else if inst.routine == .afkNap {
+                inst.routine = .playfulHop(elapsed: 0, totalDuration: 0.48, hops: 1, driftVelocityX: 0)
+                inst.triggerSquish(duration: 0.28, amplitude: 0.15)
+            }
+
+            // 8. Cursor Curiosity, Shy Scoot & Orbit-Dizzy
+            updateCursorInteractions(
+                inst,
+                dt: dt,
+                mousePt: mouseScreenPt,
+                panelSize: panelSize,
+                floorMinX: activeMinX,
+                floorMaxX: activeMaxX
+            )
+
+            // 9. Step Grounded Organic Routine (+ opportunistic snatch of a nearby stashed desktop icon!)
+            if inst.carriedLoot == nil && inst.anticsCooldown <= 0 && spaceConfiguration.playfulAnticsEnabled {
+                let mouthProbe = CGPoint(x: inst.position.x + panelSize.width * 0.5, y: inst.position.y + 28)
+                if let claimed = lootStage.claimNearestStashedLoot(near: mouthProbe, maxDistance: 52) {
+                    inst.carriedLoot = claimed
+                    inst.carriedLootRemaining = Double.random(in: 10.0...16.0)
+                    inst.anticsCooldown = 12.0
+                    inst.triggerSquish(duration: 0.24, amplitude: 0.16)
+                }
+            }
+
+            stepGroundedRoutine(
+                inst,
+                dt: dt,
+                floorMinX: activeMinX,
+                floorMaxX: activeMaxX,
+                floorY: activeFloorY,
+                ceilingMaxY: screenMaxY,
+                transform: &transform
+            )
+
+            inst.panel.setFrameOrigin(inst.position)
+            renderInstanceFrame(inst, transform: transform)
+        }
+
+        // 10. Multi-Pup Social Nose-Boop Bumps!
+        resolveMultiPupSocialBumps()
+
+        // 11. Per-pixel character silhouette mouse hit-mask pass-through update
+        refreshAllPanelHitMasks(atScreenPoint: mouseScreenPt)
+    }
+
+    // MARK: - Propeller Aerial Flight (+ Mid-Air Desktop Icon Swoop)
+
+    private func stepPropellerFlightIfNeeded(
+        _ inst: LivePupInstance,
+        dt: Double,
+        panelSize: CGSize,
+        mainFloorY: CGFloat,
+        screenMinX: CGFloat,
+        screenMaxX: CGFloat,
+        screenMaxY: CGFloat,
+        transform: inout PupPoseTransform
+    ) -> Bool {
+        guard case .propellerFlight(
+            let elapsed,
+            let totalDuration,
+            var targetX,
+            var targetY,
+            let snatchesIcon,
+            var didSnatch
+        ) = inst.routine else {
+            return false
+        }
+
+        let nextElapsed = elapsed + dt
+        let clampedTotal = max(2.2, totalDuration)
+
+        // Spool-up phase (0 ..< 0.45s), cruise phase, and powered descent in final 0.85s
+        let spoolProgress = min(1.0, CGFloat(nextElapsed / 0.45))
+        let remaining = clampedTotal - nextElapsed
+        let spinRate: CGFloat = (nextElapsed < 0.45) ? (12.0 + 18.0 * spoolProgress) : (remaining < 0.7 ? 18.0 : 28.0)
+        inst.propellerRotorAngle = (inst.propellerRotorAngle + spinRate * CGFloat(dt))
+            .truncatingRemainder(dividingBy: .pi * 200.0)
+
+        transform.showsPropeller = true
+        transform.propellerDeployProgress = spoolProgress
+        transform.propellerRotorAngle = inst.propellerRotorAngle
+        transform.propellerSpinIntensity = min(1.0, spinRate / 28.0)
+
+        if nextElapsed < 0.42 {
+            // Spooling up on the ground with excited crouch
+            inst.currentAnimation = .happy
+            inst.frameCursor += dt * 6.5
+            transform.scaleY *= 0.94
+            transform.scaleX *= 1.05
+            inst.routine = .propellerFlight(
+                elapsed: nextElapsed,
+                totalDuration: clampedTotal,
+                targetX: targetX,
+                targetY: targetY,
+                snatchesDesktopIcon: snatchesIcon,
+                didSnatch: didSnatch
+            )
+            return true
+        }
+
+        // Cruise or descend smoothly
+        let goalX = min(max(screenMinX + 12, targetX), max(screenMinX + 12, screenMaxX - 12))
+        let goalY: CGFloat = (remaining <= 0.85)
+            ? mainFloorY
+            : min(max(mainFloorY + 75, targetY), max(mainFloorY + 80, screenMaxY - 14))
+
+        let dx = goalX - inst.position.x
+        let dy = goalY - inst.position.y
+        let dist = hypot(dx, dy)
+
+        if abs(dx) > 3.0 {
+            inst.facingRight = dx > 0
+        }
+
+        let maxCruiseSpeed: CGFloat = (remaining <= 0.85) ? 145.0 : 128.0
+        if dist > 2.0 {
+            let step = min(dist, maxCruiseSpeed * CGFloat(dt))
+            let ux = dx / dist
+            let uy = dy / dist
+            inst.position.x += ux * step
+            inst.position.y += uy * step
+            // Bank gently into horizontal flight motion
+            transform.rotationDegrees = max(-14.0, min(14.0, -ux * 11.5))
+        }
+
+        // Gentle helicopter hover wave
+        let hoverBob = CGFloat(sin(nextElapsed * 4.4)) * 3.2
+        transform.hopOffsetY = max(0, hoverBob + 3.2)
+        inst.currentAnimation = .dangle
+        inst.frameCursor += dt * 4.6
+
+        // Mid-flight Desktop Icon Snatch!
+        if snatchesIcon && !didSnatch && nextElapsed >= clampedTotal * 0.36 {
+            didSnatch = true
+            if inst.carriedLoot == nil {
+                let probe = CGPoint(x: inst.position.x + panelSize.width * 0.5, y: inst.position.y + panelSize.height * 0.4)
+                let snatched = lootStage.claimNearestStashedLoot(near: probe, maxDistance: 160)
+                    ?? lootCatalog.pickRandomDesktopItemLoot(rng: &rng)
+                inst.carriedLoot = snatched
+                inst.carriedLootRemaining = Double.random(in: 12.0...19.0)
+                inst.triggerSquish(duration: 0.28, amplitude: 0.18)
+            }
+        }
+
+        // Pick a fresh aerial waypoint if we reached the current one with plenty of flight time left
+        if dist < 16.0 && remaining > 1.35 {
+            targetX = CGFloat.random(in: (screenMinX + 16)...max(screenMinX + 20, screenMaxX - 16))
+            let minAlt = min(screenMaxY - 20, mainFloorY + 95)
+            targetY = CGFloat.random(in: minAlt...max(minAlt + 10, screenMaxY - 24))
+        }
+
+        if nextElapsed >= clampedTotal || (remaining <= 0.85 && inst.position.y <= mainFloorY + 4) {
+            inst.anticsCooldown = Double.random(in: 14.0...25.0)
+            // If still high in the air when propeller flight ends, pop open parachute while holding the icon!
+            if (inst.position.y - mainFloorY) > 110 {
+                transform.showsPropeller = false
+                inst.routine = .parachuteDrop(
+                    releaseDelay: 0,
+                    deployProgress: 0.35,
+                    swaySeed: Double.random(in: 0...(2 * .pi))
+                )
+            } else {
+                inst.position.y = mainFloorY
+                inst.velocity = .zero
+                transform.showsPropeller = false
+                transform.rotationDegrees = 0
+                inst.triggerSquish(duration: 0.32, amplitude: 0.17)
+                transitionToNextRoutine(
+                    inst,
+                    floorMinX: screenMinX,
+                    floorMaxX: screenMaxX,
+                    floorY: mainFloorY,
+                    ceilingMaxY: screenMaxY
+                )
+            }
+        } else {
+            inst.routine = .propellerFlight(
+                elapsed: nextElapsed,
+                totalDuration: clampedTotal,
+                targetX: targetX,
+                targetY: targetY,
+                snatchesDesktopIcon: snatchesIcon,
+                didSnatch: didSnatch
+            )
+        }
+        return true
+    }
+
+    /// Queries macOS HID idle duration across actual user input events (never `.null`).
+    private static func secondsSinceAnyUserHIDInput() -> Double {
+        let types: [CGEventType] = [.mouseMoved, .leftMouseDown, .rightMouseDown, .keyDown, .scrollWheel]
+        var minimum = Double.greatestFiniteMagnitude
+        for t in types {
+            let sec = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: t)
+            if sec.isFinite && sec >= 0 {
+                minimum = min(minimum, sec)
+            }
+        }
+        return minimum == .greatestFiniteMagnitude ? 0 : minimum
+    }
+
+    // MARK: - Wall Climb / Peek / Ceiling Walk / Slide
+
+    private func stepWallAndCeilingRoutinesIfNeeded(
+        _ inst: LivePupInstance,
+        dt: Double,
+        floorY: CGFloat,
+        screenMinX: CGFloat,
+        screenMaxX: CGFloat,
+        screenMaxY: CGFloat,
+        transform: inout PupPoseTransform
+    ) -> Bool {
+        switch inst.routine {
+        case .wallClimb(let side, let targetY):
+            let wallX = (side < 0) ? screenMinX : screenMaxX
+            inst.position.x = wallX
+            inst.facingRight = (side > 0)
+            inst.position.y += 58.0 * CGFloat(dt)
+            inst.currentAnimation = .walk
+            inst.frameCursor += dt * 6.8
+            transform.rotationDegrees = (side < 0) ? 15.0 : -15.0
+            let clampedTarget = min(screenMaxY, targetY)
+            if inst.position.y >= clampedTarget {
+                inst.position.y = clampedTarget
+                if clampedTarget >= screenMaxY - 12 && Double.random(in: 0...1) < 0.65 {
+                    let inwardDir: CGFloat = (side < 0) ? 1.0 : -1.0
+                    inst.routine = .ceilingWalk(direction: inwardDir, remaining: Double.random(in: 3.5...6.8))
+                } else {
+                    inst.routine = .wallPeek(side: side, remaining: Double.random(in: 2.0...4.2))
+                }
+            }
+            return true
+
+        case .wallPeek(let side, let remaining):
+            let nextRem = remaining - dt
+            inst.position.x = (side < 0) ? screenMinX : screenMaxX
+            inst.facingRight = (side < 0)
+            inst.currentAnimation = .dangle
+            inst.frameCursor += dt * 2.4
+            transform.rotationDegrees = (side < 0) ? -11.0 : 11.0
+            if nextRem <= 0 {
+                // Either pop open parachute from high up on the wall or slide down!
+                if (inst.position.y - floorY) > 170 && Double.random(in: 0...1) < 0.55 {
+                    inst.position.x += (side < 0) ? 24 : -24
+                    inst.routine = .parachuteDrop(
+                        releaseDelay: 0,
+                        deployProgress: 0.35,
+                        swaySeed: Double.random(in: 0...(2 * .pi))
+                    )
+                } else {
+                    inst.routine = .wallSlide(side: side)
+                }
+            } else {
+                inst.routine = .wallPeek(side: side, remaining: nextRem)
+            }
+            return true
+
+        case .ceilingWalk(let dir, let remaining):
+            let nextRem = remaining - dt
+            inst.position.y = screenMaxY
+            inst.facingRight = dir > 0
+            inst.position.x += dir * 42.0 * CGFloat(dt)
+            inst.currentAnimation = .dangle
+            inst.frameCursor += dt * 5.2
+            transform.rotationDegrees = CGFloat(sin(inst.frameCursor * 1.4)) * 7.0
+            transform.pivotsFromTop = true
+
+            var nextDir = dir
+            if inst.position.x <= screenMinX + 10 {
+                inst.position.x = screenMinX + 10
+                nextDir = 1.0
+            } else if inst.position.x >= screenMaxX - 10 {
+                inst.position.x = screenMaxX - 10
+                nextDir = -1.0
+            }
+
+            if nextRem <= 0 {
+                // Let go of ceiling and open parachute!
+                inst.position.y -= 8
+                inst.routine = .parachuteDrop(
+                    releaseDelay: 0,
+                    deployProgress: 0.35,
+                    swaySeed: Double.random(in: 0...(2 * .pi))
+                )
+            } else {
+                inst.routine = .ceilingWalk(direction: nextDir, remaining: nextRem)
+            }
+            return true
+
+        case .wallSlide(let side):
+            inst.position.x = (side < 0) ? screenMinX : screenMaxX
+            inst.facingRight = (side < 0)
+            inst.position.y -= 135.0 * CGFloat(dt)
+            inst.currentAnimation = .dangle
+            inst.frameCursor += dt * 3.2
+            transform.scaleX *= 0.95
+            transform.scaleY *= 1.05
+            if inst.position.y <= floorY {
+                inst.position.y = floorY
+                inst.triggerSquish(duration: 0.34, amplitude: 0.19)
+                transitionToNextRoutine(
+                    inst,
+                    floorMinX: screenMinX,
+                    floorMaxX: screenMaxX,
+                    floorY: floorY,
+                    ceilingMaxY: screenMaxY
+                )
+            }
+            return true
+
+        default:
+            return false
+        }
+    }
+
+    // MARK: - Grounded Organic Routines
+
+    private func stepGroundedRoutine(
+        _ inst: LivePupInstance,
+        dt: Double,
+        floorMinX: CGFloat,
+        floorMaxX: CGFloat,
+        floorY: CGFloat,
+        ceilingMaxY: CGFloat,
+        transform: inout PupPoseTransform
+    ) {
+        switch inst.routine {
+        case .cozySit(let remaining):
+            inst.currentAnimation = .sit
+            inst.frameCursor += dt * 1.6
+            let breath = CGFloat(sin(inst.vitalPhase * 2.4)) * 0.016
+            transform.scaleY *= (1.0 + breath)
+            transform.scaleX *= (1.0 - breath * 0.5)
+            let rem = remaining - dt
+            if rem <= 0 {
+                transitionToNextRoutine(inst, floorMinX: floorMinX, floorMaxX: floorMaxX, floorY: floorY, ceilingMaxY: ceilingMaxY)
+            } else {
+                inst.routine = .cozySit(remaining: rem)
+            }
+
+        case .afkNap:
+            inst.currentAnimation = .sit
+            inst.frameCursor += dt * 0.8
+            let breath = CGFloat(sin(inst.vitalPhase * 1.5)) * 0.022
+            transform.scaleY *= (1.0 + breath)
+            transform.scaleX *= (1.0 - breath * 0.6)
+
+        case .lookAround(let remaining, let nextFlipIn, var flips):
+            inst.currentAnimation = .idle
+            inst.frameCursor += dt * 2.2
+            let rem = remaining - dt
+            var flipTimer = nextFlipIn - dt
+            if flipTimer <= 0 && flips > 0 {
+                inst.facingRight.toggle()
+                flips -= 1
+                flipTimer = Double.random(in: 0.75...1.4)
+                inst.triggerSquish(duration: 0.20, amplitude: 0.09)
+            }
+            if rem <= 0 {
+                transitionToNextRoutine(inst, floorMinX: floorMinX, floorMaxX: floorMaxX, floorY: floorY, ceilingMaxY: ceilingMaxY)
+            } else {
+                inst.routine = .lookAround(remaining: rem, nextFlipIn: flipTimer, flipsRemaining: flips)
+            }
+
+        case .targetStroll(let rawTarget, let speedScale, var midHopDist):
+            let target = min(max(floorMinX, rawTarget), floorMaxX)
+            let delta = target - inst.position.x
+            let remainingDist = abs(delta)
+            if remainingDist <= 2.5 {
+                inst.position.x = target
+                transitionToNextRoutine(inst, floorMinX: floorMinX, floorMaxX: floorMaxX, floorY: floorY, ceilingMaxY: ceilingMaxY)
+                return
+            }
+            if let trigger = midHopDist, remainingDist <= trigger {
+                midHopDist = nil
+                inst.triggerSquish(duration: 0.22, amplitude: 0.14)
+                transform.hopOffsetY = 9.0
+            }
+            inst.facingRight = delta > 0
+            let baseWalk = min(64.0, max(34.0, CGFloat(latestVitalInput.moveSpeedPointsPerSec) * 0.58)) * speedScale
+            let easeFactor = min(1.0, max(0.50, remainingDist / 26.0))
+            let step = min(remainingDist, baseWalk * easeFactor * CGFloat(dt))
+            inst.position.x += (delta > 0 ? step : -step)
+            inst.currentAnimation = .walk
+            inst.frameCursor += dt * Double(5.6 * speedScale)
+            transform.hopOffsetY = max(transform.hopOffsetY, abs(sin(CGFloat(inst.frameCursor) * .pi)) * 2.0)
+            inst.routine = .targetStroll(targetX: target, speedScale: speedScale, midHopAtDistance: midHopDist)
+
+        case .vitalBurst(let rawTarget, let remaining):
+            let target = min(max(floorMinX, rawTarget), floorMaxX)
+            let delta = target - inst.position.x
+            let rem = remaining - dt
+            if abs(delta) <= 4.0 || rem <= 0 {
+                inst.triggerSquish(duration: 0.30, amplitude: 0.16)
+                inst.routine = .lookAround(remaining: Double.random(in: 1.8...3.2), nextFlipIn: 0.9, flipsRemaining: 1)
+                return
+            }
+            inst.facingRight = delta > 0
+            let sprintSpeed = min(155.0, max(95.0, CGFloat(latestVitalInput.moveSpeedPointsPerSec) * 0.90))
+            let step = min(abs(delta), sprintSpeed * CGFloat(dt))
+            inst.position.x += (delta > 0 ? step : -step)
+            inst.currentAnimation = .run
+            inst.frameCursor += dt * 9.8
+            transform.hopOffsetY = abs(sin(CGFloat(inst.frameCursor) * .pi)) * 3.4
+            inst.routine = .vitalBurst(targetX: target, remaining: rem)
+
+        case .feverRest(let remaining, let trudgeTarget):
+            inst.currentAnimation = .fever
+            let pant = CGFloat(sin(inst.vitalPhase * 4.2)) * 0.026
+            transform.scaleY *= (1.0 + pant)
+            transform.scaleX *= (1.0 - pant * 0.5)
+
+            var nextTarget = trudgeTarget
+            if let t = trudgeTarget {
+                let clamped = min(max(floorMinX, t), floorMaxX)
+                let delta = clamped - inst.position.x
+                if abs(delta) <= 2.5 {
+                    nextTarget = nil
+                } else {
+                    inst.facingRight = delta > 0
+                    let step = min(abs(delta), 26.0 * CGFloat(dt))
+                    inst.position.x += (delta > 0 ? step : -step)
+                    inst.frameCursor += dt * 4.0
+                }
+            } else {
+                inst.frameCursor += dt * 2.6
+            }
+
+            let rem = remaining - dt
+            if rem <= 0 {
+                transitionToNextRoutine(inst, floorMinX: floorMinX, floorMaxX: floorMaxX, floorY: floorY, ceilingMaxY: ceilingMaxY)
+            } else {
+                inst.routine = .feverRest(remaining: rem, trudgeTargetX: nextTarget)
+            }
+
+        case .playfulHop(let elapsed, let total, let hops, let driftVx):
+            let nextElapsed = elapsed + dt
+            inst.currentAnimation = .happy
+            inst.frameCursor += dt * 6.2
+            if abs(driftVx) > 0.5 {
+                inst.facingRight = driftVx > 0
+                inst.position.x = min(max(floorMinX, inst.position.x + driftVx * CGFloat(dt)), floorMaxX)
+            }
+            let cycleProgress = (nextElapsed / max(0.2, total)) * Double(max(1, hops))
+            let hopArc = sin((cycleProgress.truncatingRemainder(dividingBy: 1.0)) * .pi)
+            transform.hopOffsetY = CGFloat(max(0, hopArc)) * 14.0
+            if nextElapsed >= total {
+                inst.triggerSquish(duration: 0.26, amplitude: 0.15)
+                transitionToNextRoutine(inst, floorMinX: floorMinX, floorMaxX: floorMaxX, floorY: floorY, ceilingMaxY: ceilingMaxY)
+            } else {
+                inst.routine = .playfulHop(elapsed: nextElapsed, totalDuration: total, hops: hops, driftVelocityX: driftVx)
+            }
+
+        case .shyScoot(let rawTarget, let lookBackRight):
+            let target = min(max(floorMinX, rawTarget), floorMaxX)
+            let delta = target - inst.position.x
+            if abs(delta) <= 3.0 {
+                inst.facingRight = lookBackRight
+                inst.triggerSquish(duration: 0.24, amplitude: 0.13)
+                inst.routine = .lookAround(remaining: 2.0, nextFlipIn: 1.4, flipsRemaining: 0)
+                return
+            }
+            inst.facingRight = delta > 0
+            let step = min(abs(delta), 125.0 * CGFloat(dt))
+            inst.position.x += (delta > 0 ? step : -step)
+            inst.currentAnimation = .run
+            inst.frameCursor += dt * 9.0
+            transform.hopOffsetY = 2.0
+
+        case .dizzySwirl(let remaining):
+            inst.currentAnimation = .fever
+            inst.frameCursor += dt * 4.5
+            transform.rotationDegrees = CGFloat(sin(inst.vitalPhase * 9.0)) * 7.5
+            let rem = remaining - dt
+            if rem <= 0 {
+                inst.routine = .lookAround(remaining: 2.0, nextFlipIn: 0.8, flipsRemaining: 1)
+            } else {
+                inst.routine = .dizzySwirl(remaining: rem)
+            }
+
+        case .noseBump(let elapsed, let retreatDir):
+            let nextElapsed = elapsed + dt
+            if nextElapsed < 0.36 {
+                let p = nextElapsed / 0.36
+                inst.position.x = min(max(floorMinX, inst.position.x + retreatDir * 52.0 * CGFloat(dt)), floorMaxX)
+                transform.hopOffsetY = CGFloat(sin(p * .pi)) * 11.0
+                inst.currentAnimation = .happy
+            } else {
+                inst.currentAnimation = .idle
+            }
+            inst.frameCursor += dt * 4.2
+            if nextElapsed >= 1.15 {
+                inst.facingRight = retreatDir > 0
+                transitionToNextRoutine(inst, floorMinX: floorMinX, floorMaxX: floorMaxX, floorY: floorY, ceilingMaxY: ceilingMaxY)
+            } else {
+                inst.routine = .noseBump(elapsed: nextElapsed, retreatDirection: retreatDir)
+            }
+
+        case .digDock(let elapsed, let totalDuration, let dockEdge):
+            let total = max(1.6, totalDuration)
+            let nextElapsed = elapsed + dt
+            let progress = min(1.0, CGFloat(nextElapsed / total))
+
+            if inst.pendingDockLoot == nil {
+                let seam = inst.pendingDockSeamAnchor ?? CGPoint(x: inst.position.x + 56, y: floorY + 6)
+                inst.pendingDockLoot = lootCatalog.pickDugUpDockPrize(dockReturnAnchor: seam, rng: &rng)
+            }
+            if dockEdge == .left {
+                inst.facingRight = false
+            } else if dockEdge == .right {
+                inst.facingRight = true
+            }
+
+            // Rapid paw digging animation + forward lean + excited micro-bob
+            inst.currentAnimation = .run
+            inst.frameCursor += dt * 13.5
+            let lean: CGFloat = inst.facingRight ? -11.0 : 11.0
+            transform.rotationDegrees = lean + CGFloat(sin(nextElapsed * 24.0)) * 2.5
+            transform.hopOffsetY = abs(CGFloat(sin(nextElapsed * 18.0))) * 2.6
+
+            let emerge = max(0, (progress - 0.42) / 0.55)
+            transform.dockMischief = .digging(
+                phase: nextElapsed,
+                facingRight: inst.facingRight,
+                dockEdge: dockEdge,
+                emergingProgress: emerge
+            )
+
+            if nextElapsed >= total {
+                if let prize = inst.pendingDockLoot {
+                    inst.carriedLoot = prize
+                    inst.carriedLootRemaining = Double.random(in: 11.0...17.0)
+                }
+                inst.pendingDockLoot = nil
+                inst.pendingDockSeamAnchor = nil
+                inst.anticsCooldown = Double.random(in: 14.0...24.0)
+                transform.dockMischief = .none
+                transform.rotationDegrees = 0
+                inst.triggerSquish(duration: 0.32, amplitude: 0.19)
+                let celebrateDrift: CGFloat = inst.facingRight ? 38 : -38
+                inst.routine = .playfulHop(elapsed: 0, totalDuration: 0.72, hops: 2, driftVelocityX: celebrateDrift)
+            } else {
+                inst.routine = .digDock(elapsed: nextElapsed, totalDuration: total, dockEdge: dockEdge)
+            }
+
+        case .pluckDockIcon(let elapsed, let totalDuration, let dockEdge):
+            let total = max(1.1, totalDuration)
+            let nextElapsed = elapsed + dt
+            let progress = min(1.0, CGFloat(nextElapsed / total))
+
+            if inst.pendingDockLoot == nil {
+                let seam = inst.pendingDockSeamAnchor ?? CGPoint(x: inst.position.x + 56, y: floorY + 6)
+                inst.pendingDockLoot = lootCatalog.pickRandomDockLoot(dockReturnAnchor: seam, rng: &rng).loot
+                inst.pendingDockSeamAnchor = seam
+            }
+            if dockEdge == .left {
+                inst.facingRight = false
+            } else if dockEdge == .right {
+                inst.facingRight = true
+            }
+
+            let popMoment: CGFloat = 0.64
+            if progress < popMoment {
+                // Tugging backward with strain wobble!
+                let tugP = progress / popMoment
+                inst.currentAnimation = .walk
+                inst.frameCursor += dt * 7.5
+                let pullLean: CGFloat = inst.facingRight ? 17.5 : -17.5
+                let strainShake = CGFloat(sin(nextElapsed * 36.0)) * 2.4
+                transform.rotationDegrees = pullLean + strainShake
+                transform.scaleX *= 1.04
+                transform.scaleY *= 0.95
+                transform.dockMischief = .plucking(
+                    tugProgress: tugP,
+                    popBurstProgress: 0,
+                    facingRight: inst.facingRight,
+                    dockEdge: dockEdge
+                )
+            } else {
+                // POP! Icon snaps free into the pup's mouth + dashed empty slot appears at Dock seam!
+                if inst.carriedLoot == nil, let stolen = inst.pendingDockLoot {
+                    inst.carriedLoot = stolen
+                    inst.carriedLootRemaining = Double.random(in: 12.0...19.0)
+                    let seam = inst.pendingDockSeamAnchor ?? CGPoint(x: inst.position.x + 56, y: floorY + 6)
+                    lootStage.showDockPluckedGhost(at: seam, edge: dockEdge, label: stolen.title)
+                    inst.pendingDockLoot = nil
+                    inst.triggerSquish(duration: 0.34, amplitude: 0.22)
+                }
+                let popP = min(1.0, (progress - popMoment) / max(0.05, 1.0 - popMoment))
+                inst.currentAnimation = .happy
+                inst.frameCursor += dt * 7.0
+                let recoilDir: CGFloat = inst.facingRight ? -1.0 : 1.0
+                inst.position.x = min(max(floorMinX, inst.position.x + recoilDir * 72.0 * CGFloat(dt)), floorMaxX)
+                transform.hopOffsetY = sin(popP * .pi) * 14.0
+                transform.dockMischief = .plucking(
+                    tugProgress: 1.0,
+                    popBurstProgress: popP,
+                    facingRight: inst.facingRight,
+                    dockEdge: dockEdge
+                )
+            }
+
+            if nextElapsed >= total {
+                inst.pendingDockLoot = nil
+                inst.pendingDockSeamAnchor = nil
+                inst.anticsCooldown = Double.random(in: 15.0...26.0)
+                transform.dockMischief = .none
+                transform.rotationDegrees = 0
+                // Immediately trot away proudly carrying the stolen Dock icon!
+                let getawayTarget = PupBehaviorPlanner.pickNearbyDestination(
+                    from: inst.position.x,
+                    minX: floorMinX,
+                    maxX: floorMaxX,
+                    minDist: 110,
+                    maxDist: 280,
+                    rng: &rng
+                )
+                inst.routine = .targetStroll(targetX: getawayTarget, speedScale: 1.22, midHopAtDistance: 85)
+            } else {
+                inst.routine = .pluckDockIcon(elapsed: nextElapsed, totalDuration: total, dockEdge: dockEdge)
+            }
+
+        case .parachuteDrop, .propellerFlight, .wallClimb, .wallPeek, .ceilingWalk, .wallSlide:
+            break
+        }
+    }
+
+    private func transitionToNextRoutine(
+        _ inst: LivePupInstance,
+        floorMinX: CGFloat,
+        floorMaxX: CGFloat,
+        floorY: CGFloat,
+        ceilingMaxY: CGFloat
+    ) {
+        let pf = DockAndScreenLayout.playfield(
+            containing: inst.position,
+            from: cachedPlayfields.isEmpty ? DockAndScreenLayout.allResolvedPlayfields() : cachedPlayfields
+        )
+        let ctx = PupDecisionContext(
+            currentX: inst.position.x,
+            floorMinX: floorMinX,
+            floorMaxX: floorMaxX,
+            floorY: floorY,
+            ceilingMaxY: ceilingMaxY,
+            isOnWindowPerch: inst.perchedWindowID != nil,
+            dockPlacement: pf.dockPlacement,
+            isCarryingLoot: inst.carriedLoot != nil,
+            playfulAnticsEnabled: spaceConfiguration.playfulAnticsEnabled,
+            anticsCooldownRemaining: inst.anticsCooldown,
+            vitalMode: latestVitalInput.mode,
+            feverLevel: latestVitalInput.feverLevel,
+            burstCooldownRemaining: inst.burstCooldown
+        )
+        let decision = PupBehaviorPlanner.chooseNextRoutine(
+            after: inst.routine,
+            context: ctx,
+            rng: &rng
+        )
+        inst.routine = decision.routine
+        inst.burstCooldown = decision.newBurstCooldown
+
+        switch decision.routine {
+        case .digDock(_, _, let edge):
+            let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
+            let seamX = inst.position.x + panelSize.width * 0.5
+            let seamPt: CGPoint = switch edge {
+            case .left: CGPoint(x: pf.walkableFrame.minX, y: inst.position.y + 32)
+            case .right: CGPoint(x: pf.walkableFrame.maxX, y: inst.position.y + 32)
+            case .bottom, .hiddenOrNone: CGPoint(x: seamX, y: pf.walkableFrame.minY)
+            }
+            inst.pendingDockSeamAnchor = seamPt
+            inst.pendingDockLoot = lootCatalog.pickDugUpDockPrize(dockReturnAnchor: seamPt, rng: &rng)
+            inst.anticsCooldown = Double.random(in: 14.0...24.0)
+
+        case .pluckDockIcon(_, _, let edge):
+            let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
+            let seamX = inst.position.x + panelSize.width * 0.5
+            let seamPt: CGPoint = switch edge {
+            case .left: CGPoint(x: pf.walkableFrame.minX, y: inst.position.y + 32)
+            case .right: CGPoint(x: pf.walkableFrame.maxX, y: inst.position.y + 32)
+            case .bottom, .hiddenOrNone: CGPoint(x: seamX, y: pf.walkableFrame.minY)
+            }
+            inst.pendingDockSeamAnchor = seamPt
+            inst.pendingDockLoot = lootCatalog.pickRandomDockLoot(dockReturnAnchor: seamPt, rng: &rng).loot
+            inst.anticsCooldown = Double.random(in: 15.0...26.0)
+
+        case .propellerFlight:
+            inst.anticsCooldown = Double.random(in: 14.0...25.0)
+
+        default:
+            break
+        }
+    }
+
+    // MARK: - Mouse Curiosity, Shy Scoot & Orbit-Dizzy
+
+    private func updateCursorInteractions(
+        _ inst: LivePupInstance,
+        dt: Double,
+        mousePt: CGPoint,
+        panelSize: CGSize,
+        floorMinX: CGFloat,
+        floorMaxX: CGFloat
+    ) {
+        let pupCenter = CGPoint(
+            x: inst.position.x + panelSize.width * 0.5,
+            y: inst.position.y + panelSize.height * 0.35
+        )
+        let dx = mousePt.x - pupCenter.x
+        let dy = mousePt.y - pupCenter.y
+        let dist = hypot(dx, dy)
+
+        if dist >= 18 && dist <= 165 && inst.dizzyCooldown <= 0 {
+            let angle = atan2(Double(dy), Double(dx))
+            if let prev = inst.lastOrbitAngle {
+                var deltaAngle = angle - prev
+                while deltaAngle > .pi { deltaAngle -= 2 * .pi }
+                while deltaAngle < -.pi { deltaAngle += 2 * .pi }
+                if abs(deltaAngle) < 1.2 {
+                    inst.accumulatedOrbitRadians += deltaAngle
+                    inst.accumulatedOrbitRadians *= pow(0.85, dt)
+                    if abs(inst.accumulatedOrbitRadians) >= .pi * 3.8 {
+                        inst.accumulatedOrbitRadians = 0
+                        inst.dizzyCooldown = 18.0
+                        inst.routine = .dizzySwirl(remaining: 2.8)
+                        return
+                    }
+                }
+            }
+            inst.lastOrbitAngle = angle
+        } else {
+            inst.lastOrbitAngle = nil
+            inst.accumulatedOrbitRadians *= pow(0.2, dt)
+        }
+
+        if case .cozySit = inst.routine, dist < 210 && abs(dx) > 22 {
+            let wantsRight = dx > 0
+            if wantsRight != inst.facingRight {
+                inst.cursorLookDelay += dt
+                if inst.cursorLookDelay >= 0.45 {
+                    inst.facingRight = wantsRight
+                    inst.cursorLookDelay = 0
+                }
+            } else {
+                inst.cursorLookDelay = 0
+            }
+        }
+
+        if dist < 48 && inst.shyCooldown <= 0 {
+            inst.cursorHoverElapsed += dt
+            if inst.cursorHoverElapsed >= 1.5 {
+                inst.cursorHoverElapsed = 0
+                inst.shyCooldown = 12.0
+                if Double.random(in: 0...1) < 0.45 && (floorMaxX - floorMinX) > 130 {
+                    let awayRight = (dx < 0 && (floorMaxX - inst.position.x) > 85) || (inst.position.x - floorMinX) < 85
+                    let scootDist = CGFloat.random(in: 90...140)
+                    let target = awayRight
+                        ? min(floorMaxX, inst.position.x + scootDist)
+                        : max(floorMinX, inst.position.x - scootDist)
+                    inst.triggerSquish(duration: 0.18, amplitude: 0.14)
+                    inst.routine = .shyScoot(targetX: target, lookBackRight: !awayRight)
+                }
+            }
+        } else {
+            inst.cursorHoverElapsed = max(0, inst.cursorHoverElapsed - dt * 2)
+        }
+    }
+
+    // MARK: - Multi-Pup Social Collisions
+
+    private func resolveMultiPupSocialBumps() {
+        guard orderedInstanceIDs.count >= 2 else { return }
+        for i in 0..<(orderedInstanceIDs.count - 1) {
+            guard let a = instances[orderedInstanceIDs[i]], !a.isDragging, a.bumpCooldown <= 0 else { continue }
+            for j in (i + 1)..<orderedInstanceIDs.count {
+                guard let b = instances[orderedInstanceIDs[j]], !b.isDragging, b.bumpCooldown <= 0 else { continue }
+                guard abs(a.position.y - b.position.y) < 10 else { continue }
+
+                let dx = b.position.x - a.position.x
+                guard abs(dx) < 44 else { continue }
+
+                let aMovingTowardB = (dx > 0 && a.facingRight) || (dx < 0 && !a.facingRight)
+                let bMovingTowardA = (dx > 0 && !b.facingRight) || (dx < 0 && b.facingRight)
+                guard aMovingTowardB || bMovingTowardA else { continue }
+
+                let aIsWalking: Bool = switch a.routine {
+                case .targetStroll, .vitalBurst: true
+                default: false
+                }
+                let bIsWalking: Bool = switch b.routine {
+                case .targetStroll, .vitalBurst: true
+                default: false
+                }
+                guard aIsWalking || bIsWalking else { continue }
+
+                let dirA: CGFloat = (dx >= 0) ? -1.0 : 1.0
+                a.facingRight = (dx >= 0)
+                b.facingRight = (dx < 0)
+                a.triggerSquish(duration: 0.30, amplitude: 0.18)
+                b.triggerSquish(duration: 0.30, amplitude: 0.18)
+
+                // Playful icon-steal relay when two pups boop noses!
+                if let lootA = a.carriedLoot, b.carriedLoot == nil, Double.random(in: 0...1) < 0.55 {
+                    a.carriedLoot = nil
+                    b.carriedLoot = lootA
+                    b.carriedLootRemaining = Double.random(in: 10.0...16.0)
+                } else if let lootB = b.carriedLoot, a.carriedLoot == nil, Double.random(in: 0...1) < 0.55 {
+                    b.carriedLoot = nil
+                    a.carriedLoot = lootB
+                    a.carriedLootRemaining = Double.random(in: 10.0...16.0)
+                }
+
+                a.routine = .noseBump(elapsed: 0, retreatDirection: dirA)
+                b.routine = .noseBump(elapsed: 0, retreatDirection: -dirA)
+                a.bumpCooldown = 8.5
+                b.bumpCooldown = 8.5
+            }
+        }
+    }
+
+    // MARK: - Sprite Rendering & Mouse Wiring
+
+    private func renderInstanceFrame(_ inst: LivePupInstance, transform: PupPoseTransform) {
+        let frames = inst.pack.frames(for: inst.currentAnimation)
+        guard !frames.isEmpty else { return }
+        let idx = Int(floor(inst.frameCursor)) % frames.count
+        let baseFrame = frames[max(0, idx)]
+
+        let isAirborneOrWall: Bool = switch inst.routine {
+        case .parachuteDrop, .propellerFlight, .wallClimb, .wallPeek, .ceilingWalk, .wallSlide:
+            true
+        default:
+            inst.isDragging || transform.hopOffsetY > 4.0
+        }
+
+        var finalTransform = transform
+        finalTransform.accentHex = inst.pack.manifest.palette.accentHex
+
+        let visual = VitalVisualParameters(
+            feverLevel: latestVitalInput.feverLevel,
+            networkPaceLevel: latestVitalInput.networkPaceLevel,
+            facingRight: inst.facingRight,
+            phase: inst.vitalPhase,
+            drawsGroundShadow: !isAirborneOrWall,
+            accentColor: RGBAColor(hex: inst.pack.manifest.palette.accentHex),
+            feverColor: RGBAColor(hex: inst.pack.manifest.palette.feverTintHex)
+        )
+        let canvas = inst.panel.canvasView
+        canvas.baseSilhouetteMask = SpriteSilhouetteCache.mask(for: baseFrame)
+        canvas.facingRightForHitTest = inst.facingRight
+        canvas.emergingDockIcon = inst.pendingDockLoot?.iconImage
+        if let carried = inst.carriedLoot {
+            canvas.carriedLootVisual = CarriedLootVisual(
+                iconImage: carried.iconImage,
+                labelText: carried.showsFinderLabelPill ? carried.title : nil,
+                facingRight: inst.facingRight,
+                bobPhase: inst.frameCursor
+            )
+        } else {
+            canvas.carriedLootVisual = nil
+        }
+        canvas.poseTransform = finalTransform
+        canvas.spriteImage = VitalSpriteEffects.renderDesktopFrame(
+            baseImage: baseFrame,
+            parameters: visual
+        )
+    }
+
+    private func wireMouseHandlers(for inst: LivePupInstance) {
+        let instID = inst.instanceID
+        let charID = inst.characterID
+        inst.panel.canvasView.contextMenuProvider = { [weak self] in
+            self?.contextMenuBuilder?(instID, charID)
+        }
+
+        inst.panel.canvasView.onDragBegan = { [weak self, weak inst] screenPt in
+            guard let self, let inst else { return }
+            inst.isDragging = true
+            inst.perchedWindowID = nil
+            inst.pendingDockLoot = nil
+            inst.pendingDockSeamAnchor = nil
+            inst.velocity = .zero
+            inst.lastDragPoint = screenPt
+            let now = ProcessInfo.processInfo.systemUptime
+            inst.dragSamples = [(now, screenPt)]
+            inst.panel.ignoresMouseEvents = false
+            self.renderInstanceFrame(inst, transform: PupPoseTransform(pivotsFromTop: true))
+        }
+
+        inst.panel.canvasView.onDragMoved = { [weak self, weak inst] screenPt in
+            guard let self, let inst else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            let dx = screenPt.x - inst.lastDragPoint.x
+            let dy = screenPt.y - inst.lastDragPoint.y
+
+            inst.dragSamples.append((now, screenPt))
+            while inst.dragSamples.count > 1 && (now - inst.dragSamples[0].time) > 0.11 {
+                inst.dragSamples.removeFirst()
+            }
+
+            if let first = inst.dragSamples.first {
+                let dt = max(0.008, now - first.time)
+                let vx = (screenPt.x - first.point.x) / dt
+                let targetAngle = max(-32.0, min(32.0, -vx * 0.032))
+                inst.pendulumAngle = inst.pendulumAngle * 0.65 + targetAngle * 0.35
+            }
+
+            if abs(dx) > 1.5 {
+                inst.facingRight = dx > 0
+            }
+            inst.position.x += dx
+            inst.position.y += dy
+            inst.lastDragPoint = screenPt
+            inst.panel.setFrameOrigin(inst.position)
+            self.renderInstanceFrame(
+                inst,
+                transform: PupPoseTransform(rotationDegrees: inst.pendulumAngle, pivotsFromTop: true)
+            )
+        }
+
+        inst.panel.canvasView.onDragEnded = { [weak self, weak inst] screenPt in
+            guard let self, let inst else { return }
+            inst.isDragging = false
+            // Reset any special routine so gravity/throw takes over first
+            switch inst.routine {
+            case .parachuteDrop, .propellerFlight, .digDock, .pluckDockIcon:
+                inst.routine = .cozySit(remaining: 2.5)
+            default:
+                break
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            inst.dragSamples.append((now, screenPt))
+            if let first = inst.dragSamples.first {
+                let dt = max(0.012, now - first.time)
+                let vx = (screenPt.x - first.point.x) / dt
+                let vy = (screenPt.y - first.point.y) / dt
+                let speed = hypot(vx, vy)
+                if speed > 180 {
+                    inst.velocity = CGVector(
+                        dx: max(-880, min(880, vx * 0.58)),
+                        dy: max(-720, min(780, vy * 0.58))
+                    )
+                }
+            }
+            inst.dragSamples.removeAll()
+            self.refreshAllPanelHitMasks(atScreenPoint: screenPt)
+        }
+
+        inst.panel.canvasView.onSingleClick = { [weak self, weak inst] in
+            guard let self, let inst else { return }
+            // Clicking a pup that is carrying a stolen icon makes it drop/stash the icon in surprise!
+            if let carried = inst.carriedLoot {
+                self.stashPupCarriedLoot(inst, item: carried)
+                inst.triggerSquish(duration: 0.34, amplitude: 0.22)
+                inst.routine = .playfulHop(elapsed: 0, totalDuration: 0.52, hops: 1, driftVelocityX: inst.facingRight ? -28 : 28)
+                self.onPetInteraction?(charID)
+                return
+            }
+            if case .parachuteDrop = inst.routine {
+                inst.routine = .cozySit(remaining: 2.5)
+                inst.velocity = CGVector(dx: 0, dy: -60)
+                return
+            }
+            if case .propellerFlight = inst.routine {
+                inst.routine = .parachuteDrop(releaseDelay: 0, deployProgress: 0.35, swaySeed: Double.random(in: 0...(2 * .pi)))
+                return
+            }
+            if Bool.random() {
+                inst.triggerSquish(duration: 0.38, amplitude: 0.22)
+                inst.routine = .playfulHop(elapsed: 0, totalDuration: 0.46, hops: 1, driftVelocityX: 0)
+            } else {
+                let drift: CGFloat = inst.facingRight ? 30 : -30
+                inst.routine = .playfulHop(elapsed: 0, totalDuration: 0.90, hops: 2, driftVelocityX: drift)
+            }
+            self.onPetInteraction?(charID)
+        }
+    }
+
+    private func installMouseHitTestMonitors() {
+        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged]
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshAllPanelHitMasks(atScreenPoint: NSEvent.mouseLocation)
+            }
+        }
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            self?.refreshAllPanelHitMasks(atScreenPoint: NSEvent.mouseLocation)
+            return event
+        }
+    }
+
+    /// Dynamically toggles `NSPanel.ignoresMouseEvents` per pixel using the character's 64x64 alpha silhouette mask
+    /// so transparent rectangular padding, ground shadows, and particle effects NEVER block clicks on apps behind PacePup.
+    public func refreshAllPanelHitMasks(atScreenPoint mousePt: CGPoint) {
+        let forceClickThrough = spaceConfiguration.clickThroughEnabled
+        let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
+
+        for instID in orderedInstanceIDs {
+            guard let inst = instances[instID] else { continue }
+            if forceClickThrough {
+                if !inst.panel.ignoresMouseEvents {
+                    inst.panel.ignoresMouseEvents = true
+                }
+                continue
+            }
+            if inst.isDragging {
+                if inst.panel.ignoresMouseEvents {
+                    inst.panel.ignoresMouseEvents = false
+                }
+                continue
+            }
+
+            let panelRect = CGRect(origin: inst.position, size: panelSize)
+            let hitsCharacter: Bool
+            if panelRect.contains(mousePt) {
+                hitsCharacter = inst.panel.canvasView.hitsCharacterSilhouette(
+                    atScreenPoint: mousePt,
+                    panelOrigin: inst.position
+                )
+            } else {
+                hitsCharacter = false
+            }
+
+            let shouldIgnore = !hitsCharacter
+            if inst.panel.ignoresMouseEvents != shouldIgnore {
+                inst.panel.ignoresMouseEvents = shouldIgnore
+            }
+        }
+
+        lootStage.refreshMouseHitMasks(at: mousePt, clickThroughEnabled: forceClickThrough)
+    }
+
+    private func panelDimensions(for scale: Double) -> (panelSize: CGSize, spritePoints: CGFloat) {
+        let spritePts = round(82.0 * CGFloat(scale))
+        let w = spritePts + PupCanvasView.horizontalPadding * 2
+        let h = spritePts + PupCanvasView.bottomPadding + PupCanvasView.topPadding
+        return (CGSize(width: w, height: h), spritePts)
+    }
+
+    private func primaryActivePlayfield() -> ResolvedScreenPlayfield {
+        if cachedPlayfields.isEmpty {
+            cachedPlayfields = DockAndScreenLayout.allResolvedPlayfields()
+        }
+        return DockAndScreenLayout.playfield(containing: NSEvent.mouseLocation, from: cachedPlayfields)
+    }
+
+    private func installSystemObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let spaceObs = wsCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSpaceOrDisplayTransition()
+            }
+        }
+        let wakeObs = wsCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSpaceOrDisplayTransition()
+            }
+        }
+        workspaceObservers = [spaceObs, wakeObs]
+
+        let screenObs = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSpaceOrDisplayTransition()
+            }
+        }
+        appObservers = [screenObs]
+    }
+
+    private func handleSpaceOrDisplayTransition() {
+        guard spaceConfiguration.isEnabled else { return }
+        cachedPlayfields = DockAndScreenLayout.allResolvedPlayfields()
+        let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
+        for instID in orderedInstanceIDs {
+            guard let inst = instances[instID] else { continue }
+            let pf = DockAndScreenLayout.playfield(containing: inst.position, from: cachedPlayfields)
+            let walkable = pf.walkableFrame
+            let floorY = walkable.minY - PupCanvasView.bottomPadding
+            inst.perchedWindowID = nil
+            inst.position.x = min(max(walkable.minX, inst.position.x), max(walkable.minX, walkable.maxX - panelSize.width))
+            inst.position.y = max(floorY, min(inst.position.y, walkable.maxY - panelSize.height))
+            inst.panel.setFrameOrigin(inst.position)
+            inst.panel.applySpaceConfiguration(spaceConfiguration)
+            inst.panel.orderFrontRegardless()
+        }
+    }
+}
