@@ -22,6 +22,8 @@ final class MenuBarStripView: NSView {
     var batteryText: String = "100%"
 
     private let runnerSize = CGSize(width: 22, height: 18)
+    private let metricIconSlotWidth: CGFloat = 13
+    private let metricColumnGap: CGFloat = 7
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -34,13 +36,55 @@ final class MenuBarStripView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    private func metricFont() -> NSFont {
+        NSFont.monospacedDigitSystemFont(ofSize: 11.0, weight: .regular)
+    }
+
+    private func networkFont() -> NSFont {
+        NSFont.monospacedDigitSystemFont(ofSize: 7.5, weight: .medium)
+    }
+
+    private func percentageSlotWidth(currentText: String) -> CGFloat {
+        let attrs: [NSAttributedString.Key: Any] = [.font: metricFont()]
+        let minRef = ceil(("100%" as NSString).size(withAttributes: attrs).width)
+        let actual = ceil((currentText as NSString).size(withAttributes: attrs).width)
+        return metricIconSlotWidth + max(minRef, actual) + 2
+    }
+
+    private func networkSlotWidth() -> CGFloat {
+        let attrs: [NSAttributedString.Key: Any] = [.font: networkFont()]
+        let minRef = ceil(("\u{2191} 999 KB/s" as NSString).size(withAttributes: attrs).width)
+        let upW = ceil(("\u{2191} \(uploadText)" as NSString).size(withAttributes: attrs).width)
+        let downW = ceil(("\u{2193} \(downloadText)" as NSString).size(withAttributes: attrs).width)
+        return max(minRef, upW, downW) + 3
+    }
+
     func preferredWidth() -> CGFloat {
-        var width: CGFloat = 5 + runnerSize.width + 5
-        if showsCPU { width += 44 }
-        if showsMemory { width += 46 }
-        if showsStorage { width += 44 }
-        if showsBattery { width += 44 }
-        if showsNetwork { width += 66 }
+        var width: CGFloat = 5 + runnerSize.width + 6
+        var hasMetric = false
+        if showsCPU {
+            width += percentageSlotWidth(currentText: cpuText) + metricColumnGap
+            hasMetric = true
+        }
+        if showsMemory {
+            width += percentageSlotWidth(currentText: memoryText) + metricColumnGap
+            hasMetric = true
+        }
+        if showsStorage {
+            width += percentageSlotWidth(currentText: storageText) + metricColumnGap
+            hasMetric = true
+        }
+        if showsBattery {
+            width += percentageSlotWidth(currentText: batteryText) + metricColumnGap
+            hasMetric = true
+        }
+        if showsNetwork {
+            width += networkSlotWidth() + metricColumnGap
+            hasMetric = true
+        }
+        if hasMetric {
+            width -= (metricColumnGap - 5)
+        }
         return ceil(width)
     }
 
@@ -74,23 +118,27 @@ final class MenuBarStripView: NSView {
         var cursorX: CGFloat = 5 + runnerSize.width + 6
 
         if showsCPU {
-            drawIconAndValue(symbolName: "cpu", value: cpuText, at: cursorX, width: 42, color: color)
-            cursorX += 44
+            let slotW = percentageSlotWidth(currentText: cpuText)
+            drawIconAndValue(symbolName: "cpu", value: cpuText, at: cursorX, color: color)
+            cursorX += slotW + metricColumnGap
         }
 
         if showsMemory {
-            drawIconAndValue(symbolName: "memorychip", value: memoryText, at: cursorX, width: 44, color: color)
-            cursorX += 46
+            let slotW = percentageSlotWidth(currentText: memoryText)
+            drawIconAndValue(symbolName: "memorychip", value: memoryText, at: cursorX, color: color)
+            cursorX += slotW + metricColumnGap
         }
 
         if showsStorage {
-            drawIconAndValue(symbolName: "internaldrive", value: storageText, at: cursorX, width: 42, color: color)
-            cursorX += 44
+            let slotW = percentageSlotWidth(currentText: storageText)
+            drawIconAndValue(symbolName: "internaldrive", value: storageText, at: cursorX, color: color)
+            cursorX += slotW + metricColumnGap
         }
 
         if showsBattery {
-            drawIconAndValue(symbolName: "battery.100percent", value: batteryText, at: cursorX, width: 42, color: color)
-            cursorX += 44
+            let slotW = percentageSlotWidth(currentText: batteryText)
+            drawIconAndValue(symbolName: "battery.100percent", value: batteryText, at: cursorX, color: color)
+            cursorX += slotW + metricColumnGap
         }
 
         if showsNetwork {
@@ -98,7 +146,6 @@ final class MenuBarStripView: NSView {
                 up: "\u{2191} \(uploadText)",
                 down: "\u{2193} \(downloadText)",
                 at: cursorX,
-                width: 64,
                 color: color
             )
         }
@@ -108,10 +155,8 @@ final class MenuBarStripView: NSView {
         symbolName: String,
         value: String,
         at x: CGFloat,
-        width: CGFloat,
         color: NSColor
     ) {
-        let iconWidth: CGFloat = 12
         if let baseImg = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) {
             let cfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .regular)
             let symbol = (baseImg.withSymbolConfiguration(cfg) ?? baseImg)
@@ -125,33 +170,29 @@ final class MenuBarStripView: NSView {
             }
         }
 
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 11.0, weight: .regular)
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
+            .font: metricFont(),
             .foregroundColor: color
         ]
-        let textSize = (value as NSString).size(withAttributes: attrs)
+        let nsStr = value as NSString
+        let textSize = nsStr.size(withAttributes: attrs)
         let textY = floor((bounds.height - textSize.height) * 0.5)
-        (value as NSString).draw(
-            in: NSRect(x: x + iconWidth + 1, y: textY, width: width - iconWidth, height: textSize.height + 1),
-            withAttributes: attrs
-        )
+        // Draw at single-line point (never NSRect) so 3-digit "100%" never wraps "%" onto a hidden second line!
+        nsStr.draw(at: NSPoint(x: x + metricIconSlotWidth, y: textY), withAttributes: attrs)
     }
 
     private func drawNetworkPair(
         up: String,
         down: String,
         at x: CGFloat,
-        width: CGFloat,
         color: NSColor
     ) {
-        let netFont = NSFont.monospacedDigitSystemFont(ofSize: 7.5, weight: .medium)
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: netFont,
+            .font: networkFont(),
             .foregroundColor: color
         ]
-        (up as NSString).draw(in: NSRect(x: x, y: 11, width: width, height: 9.5), withAttributes: attrs)
-        (down as NSString).draw(in: NSRect(x: x, y: 2, width: width, height: 9.5), withAttributes: attrs)
+        (up as NSString).draw(at: NSPoint(x: x, y: 11), withAttributes: attrs)
+        (down as NSString).draw(at: NSPoint(x: x, y: 2), withAttributes: attrs)
     }
 }
 

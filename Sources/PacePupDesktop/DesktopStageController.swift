@@ -126,6 +126,7 @@ public final class DesktopStageController {
     ) {
         self.packRepository = packRepository
         self.spaceConfiguration = configuration
+        _ = RealDesktopAndDockBridge.shared
         self.cachedDockRects = DockAndScreenLayout.liveDockRectsInAppKit()
         self.cachedPlayfields = DockAndScreenLayout.allResolvedPlayfields()
         self.lootStage.onItemFinishedReturning = { item in
