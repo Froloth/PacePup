@@ -20,6 +20,7 @@ public final class PacePupCoordinator {
 
     public var onMenuBarNeedsRefresh: (() -> Void)?
     public var onOpenSettingsRequested: (() -> Void)?
+    public var onRequestClosePopover: (() -> Void)?
     public var dashboardMenuBuilder: (() -> NSMenu)?
 
     public init(
@@ -113,6 +114,7 @@ public final class PacePupCoordinator {
     }
 
     public func parachuteDropAll() {
+        onRequestClosePopover?()
         if !preferences.desktopEnabled {
             setDesktopEnabled(true)
         }
@@ -173,11 +175,13 @@ public final class PacePupCoordinator {
     }
 
     public func triggerTextTokenSnatch(instanceID: String? = nil) {
+        onRequestClosePopover?()
         if !preferences.desktopEnabled {
             setDesktopEnabled(true)
         }
-        if !DesktopTextLineScanner.isAccessibilityTrusted {
-            DesktopTextLineScanner.requestAccessibilityPermissionPrompt()
+        refreshAccessibilityStatus()
+        if !accessibilityGranted {
+            requestAccessibilityPermissionPrompt()
             return
         }
         desktopStage.triggerTextTokenSnatch(instanceID: instanceID)
@@ -191,8 +195,16 @@ public final class PacePupCoordinator {
         accessibilityGranted
     }
 
+    public func refreshAccessibilityStatus() {
+        let trustedNow = DesktopTextLineScanner.isAccessibilityTrusted
+        if trustedNow != accessibilityGranted {
+            accessibilityGranted = trustedNow
+        }
+    }
+
     public func requestAccessibilityPermissionPrompt() {
-        let trusted = DesktopTextLineScanner.requestAccessibilityPermissionPrompt()
+        onRequestClosePopover?()
+        let trusted = DesktopTextLineScanner.resetStaleTCCAndRequestAccessibilityPrompt()
         accessibilityGranted = trusted
         if !trusted,
            let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
@@ -201,6 +213,7 @@ public final class PacePupCoordinator {
     }
 
     public func triggerPropellerFlight(instanceID: String? = nil) {
+        onRequestClosePopover?()
         if !preferences.desktopEnabled {
             setDesktopEnabled(true)
         }

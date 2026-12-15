@@ -234,6 +234,12 @@ public final class MenuBarStatusController: NSObject {
             self?.openSettingsFromPopover()
         }
 
+        coordinator.onRequestClosePopover = { [weak self] in
+            if let self, self.popover.isShown {
+                self.popover.performClose(nil)
+            }
+        }
+
         coordinator.dashboardMenuBuilder = { [weak self] in
             self?.buildAppKitMenu(clickedInstanceID: nil) ?? NSMenu()
         }
@@ -250,6 +256,7 @@ public final class MenuBarStatusController: NSObject {
 
     public func showDashboardPopover() {
         guard let button = statusItem.button, !popover.isShown else { return }
+        coordinator.refreshAccessibilityStatus()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
     }

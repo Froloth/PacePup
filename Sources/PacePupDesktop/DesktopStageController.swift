@@ -330,25 +330,43 @@ public final class DesktopStageController {
         updateTickLoopState()
     }
 
-    /// Lifts all active pups to the top of their screen so they parachute down together!
+    /// Lifts all active pups to the top of their screen so they parachute down onto visible editor code shelves or floor!
     public func parachuteDropAll() {
-        requestImmediateTextLineScan()
         let walkable = primaryActivePlayfield().walkableFrame
-        let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
+        let (panelSize, spritePts) = panelDimensions(for: spaceConfiguration.pupScale)
         let count = max(1, orderedInstanceIDs.count)
         let columnWidth = walkable.width / CGFloat(count)
+
+        let candidateShelves = cachedTextLines.filter {
+            $0.isBlockTopShelf && !$0.isNearActiveCaret && $0.appKitFrame.width >= max(96.0, spritePts * 1.15)
+        }
 
         for (idx, instID) in orderedInstanceIDs.enumerated() {
             guard let inst = instances[instID] else { continue }
             inst.clearAllPerches()
             inst.isUserDropFall = false
             inst.ignoredTextLineID = nil
-            inst.parachuteCatchMaxNormalizedY = max(0.24, 0.96 - CGFloat(idx % 4) * 0.22)
             inst.velocity = .zero
-            let colCenter = walkable.minX + columnWidth * (CGFloat(idx) + 0.5) - panelSize.width * 0.5
+
+            var targetOriginX: CGFloat
+            if !candidateShelves.isEmpty {
+                // Aim the parachute directly above actual visible code lines (instead of Xcode's empty right margin!)
+                let chosenShelf = candidateShelves[idx % candidateShelves.count]
+                let minCenter = chosenShelf.minX + 28
+                let maxCenter = max(minCenter + 1, chosenShelf.maxX - 28)
+                let chosenCenter = CGFloat.random(in: minCenter...maxCenter)
+                targetOriginX = chosenCenter - panelSize.width * 0.5
+                let shelfNormY = (chosenShelf.topY - walkable.minY) / max(1, walkable.height)
+                inst.parachuteCatchMaxNormalizedY = min(0.98, max(0.24, shelfNormY + 0.08))
+            } else {
+                inst.parachuteCatchMaxNormalizedY = max(0.24, 0.96 - CGFloat(idx % 4) * 0.22)
+                let colCenter = walkable.minX + columnWidth * (CGFloat(idx) + 0.5) - panelSize.width * 0.5
+                targetOriginX = colCenter + CGFloat.random(in: -18...18)
+            }
+
             let x = min(
                 walkable.maxX - panelSize.width - 8,
-                max(walkable.minX + 8, colCenter + CGFloat.random(in: -18...18))
+                max(walkable.minX + 8, targetOriginX)
             )
             let y = max(walkable.minY + 160, walkable.maxY - panelSize.height - 4)
             inst.position = CGPoint(x: x, y: y)
@@ -361,6 +379,49 @@ public final class DesktopStageController {
             if spaceConfiguration.isEnabled {
                 inst.panel.orderFrontRegardless()
             }
+        }
+
+        // If `cachedTextLines` wasn't populated yet on this Space, scan immediately and steer top-descending pups over real code lines!
+        if candidateShelves.isEmpty && spaceConfiguration.textLinePerchingEnabled {
+            let primaryHeight = NSScreen.screens.first?.frame.height ?? walkable.height
+            let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let selfPID = ProcessInfo.processInfo.processIdentifier
+            let scanner = axTextScanner
+            Task { [weak self] in
+                let fresh = await scanner.scanVisibleTextLines(
+                    excludingPID: selfPID,
+                    frontmostPID: frontmostPID,
+                    primaryScreenHeight: primaryHeight,
+                    walkableFrame: walkable,
+                    pupSize: spritePts
+                )
+                await MainActor.run { [weak self] in
+                    guard let self, !fresh.isEmpty else { return }
+                    self.cachedTextLines = fresh
+                    let shelves = fresh.filter {
+                        $0.isBlockTopShelf && !$0.isNearActiveCaret && $0.appKitFrame.width >= max(96.0, spritePts * 1.15)
+                    }
+                    guard !shelves.isEmpty else { return }
+                    for (idx, instID) in self.orderedInstanceIDs.enumerated() {
+                        guard let inst = self.instances[instID],
+                              case .parachuteDrop = inst.routine,
+                              inst.position.y > walkable.maxY - panelSize.height - 140 else { continue }
+                        let shelf = shelves[idx % shelves.count]
+                        let minC = shelf.minX + 28
+                        let maxC = max(minC + 1, shelf.maxX - 28)
+                        let newX = min(
+                            walkable.maxX - panelSize.width - 8,
+                            max(walkable.minX + 8, CGFloat.random(in: minC...maxC) - panelSize.width * 0.5)
+                        )
+                        inst.position.x = newX
+                        let shelfNormY = (shelf.topY - walkable.minY) / max(1, walkable.height)
+                        inst.parachuteCatchMaxNormalizedY = min(0.98, max(0.24, shelfNormY + 0.08))
+                        inst.panel.setFrameOrigin(inst.position)
+                    }
+                }
+            }
+        } else {
+            requestImmediateTextLineScan()
         }
     }
 
@@ -1322,11 +1383,14 @@ public final class DesktopStageController {
             return true
         }
 
-        // Cruise or descend smoothly
-        let goalX = min(max(screenMinX + 12, targetX), max(screenMinX + 12, screenMaxX - 12))
-        let goalY: CGFloat = (remaining <= 0.85)
+        // Cruise or descend smoothly (never abort descent early while still flying toward a snatch target!)
+        let pursuingSnatchTarget = snatchesIcon && !didSnatch
+        let shouldDescendToFloor = (remaining <= 0.85) && !pursuingSnatchTarget
+        let goalX = min(max(screenMinX + 8, targetX), max(screenMinX + 8, screenMaxX - 8))
+        let minFlightY: CGFloat = pursuingSnatchTarget ? (mainFloorY + 6) : (mainFloorY + 75)
+        let goalY: CGFloat = shouldDescendToFloor
             ? mainFloorY
-            : min(max(mainFloorY + 75, targetY), max(mainFloorY + 80, screenMaxY - 14))
+            : min(max(minFlightY, targetY), max(minFlightY + 8, screenMaxY - 10))
 
         let dx = goalX - inst.position.x
         let dy = goalY - inst.position.y
@@ -1336,7 +1400,7 @@ public final class DesktopStageController {
             inst.facingRight = dx > 0
         }
 
-        let maxCruiseSpeed: CGFloat = (remaining <= 0.85) ? 145.0 : 128.0
+        let maxCruiseSpeed: CGFloat = pursuingSnatchTarget ? 245.0 : (shouldDescendToFloor ? 145.0 : 132.0)
         if dist > 2.0 {
             let step = min(dist, maxCruiseSpeed * CGFloat(dt))
             let ux = dx / dist
@@ -1533,12 +1597,14 @@ public final class DesktopStageController {
                     let maxY = max(minY + 16, walkable.maxY - panelSize.height - 12)
                     let goalX = min(max(minX, token.appKitFrame.midX - panelSize.width * 0.5), maxX)
                     let goalY = min(max(minY, token.appKitFrame.minY - panelSize.height * 0.36), maxY)
+                    let flightDist = hypot(goalX - liveInst.position.x, goalY - liveInst.position.y)
+                    let flightDuration = max(6.0, Double(flightDist / 225.0) + 3.6)
 
                     liveInst.clearAllPerches()
                     liveInst.velocity = .zero
                     liveInst.routine = .propellerFlight(
                         elapsed: 0,
-                        totalDuration: Double.random(in: 5.4...7.8),
+                        totalDuration: flightDuration,
                         targetX: goalX,
                         targetY: goalY,
                         snatchesDesktopIcon: true,

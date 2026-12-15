@@ -185,6 +185,20 @@ public enum DesktopTextLineScanner {
         return AXIsProcessTrustedWithOptions(options)
     }
 
+    /// Clears any stale code-signature entry in macOS TCC for `com.froloth.pacepup` via Apple's documented
+    /// `/usr/bin/tccutil` CLI so macOS presents a fresh user-consent Accessibility prompt for the current binary.
+    @discardableResult
+    public static func resetStaleTCCAndRequestAccessibilityPrompt() -> Bool {
+        if AXIsProcessTrusted() { return true }
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.froloth.pacepup"
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        proc.arguments = ["reset", "Accessibility", bundleID]
+        try? proc.run()
+        proc.waitUntilExit()
+        return requestAccessibilityPermissionPrompt()
+    }
+
     // MARK: - Pure Testable UTF-16 Line & Caret Geometry Parsers
 
     /// Extracts trimmed non-whitespace UTF-16 line ranges from a viewport substring (`kAXStringForRangeParameterizedAttribute`)
@@ -933,7 +947,67 @@ actor BackgroundAXTextScanner {
             }
         }
 
+        // 3. Downward bounded window-tree fallback so even when Xcode's Project Navigator sidebar, Debug Console,
+        //    or PacePup's own menu bar popover holds focus, Xcode's `SourceEditorView` `AXTextArea` is still found!
+        if found.isEmpty {
+            var winRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute as CFString, &winRef) != .success || winRef == nil {
+                AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winRef)
+            }
+            if let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() {
+                searchWindowTreeForTextAreas(
+                    winRef as! AXUIElement,
+                    depth: 0,
+                    into: &found,
+                    window: window,
+                    primaryScreenHeight: primaryScreenHeight
+                )
+            }
+        }
+
         return found
+    }
+
+    private func searchWindowTreeForTextAreas(
+        _ element: AXUIElement,
+        depth: Int,
+        into found: inout [(element: AXUIElement, role: String)],
+        window: CandidateWindowInfo,
+        primaryScreenHeight: CGFloat
+    ) {
+        guard depth <= 10, found.count < 3 else { return }
+        guard let role = copyStringAttribute(element, kAXRoleAttribute as CFString) else { return }
+        if role == "AXMenuBar" || role == "AXToolbar" || role == "AXOutline" || role == "AXTable" {
+            return
+        }
+        if role == (kAXTextAreaRole as String) {
+            if let vis = queryVisibleCharacterRange(for: element, role: role),
+               vis.length > 0,
+               !found.contains(where: { CFEqual($0.element, element) }),
+               let vp = resolveViewportAppKitRect(
+                for: element,
+                role: role,
+                windowQuartzRect: window.quartzRect,
+                primaryScreenHeight: primaryScreenHeight
+               ),
+               vp.intersects(window.appKitRect) {
+                found.append((element, role))
+            }
+            return
+        }
+        var childrenRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+           let children = childrenRef as? [AXUIElement] {
+            for child in children.prefix(12) {
+                searchWindowTreeForTextAreas(
+                    child,
+                    depth: depth + 1,
+                    into: &found,
+                    window: window,
+                    primaryScreenHeight: primaryScreenHeight
+                )
+            }
+        }
     }
 
     private func climbToTextControl(from start: AXUIElement) -> (element: AXUIElement, role: String)? {

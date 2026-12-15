@@ -83,7 +83,7 @@ final class PacePupAppDelegate: NSObject, NSApplicationDelegate {
 
         if (coordinator.preferences.textLinePerchingEnabled || coordinator.preferences.textSnatchMischiefEnabled)
             && !coordinator.isAccessibilityTrusted {
-            DesktopTextLineScanner.requestAccessibilityPermissionPrompt()
+            DesktopTextLineScanner.resetStaleTCCAndRequestAccessibilityPrompt()
         }
     }
 
@@ -96,6 +96,7 @@ final class PacePupAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         struct VerificationReport: Codable {
+            var axTrusted: Bool
             var activationPolicyAccessory: Bool
             var panelCount: Int
             var cgOnScreenFloatingWindows: Int
@@ -110,6 +111,7 @@ final class PacePupAppDelegate: NSObject, NSApplicationDelegate {
         }.count
 
         let report = VerificationReport(
+            axTrusted: DesktopTextLineScanner.isAccessibilityTrusted,
             activationPolicyAccessory: NSApplication.shared.activationPolicy() == .accessory,
             panelCount: diagnostics.count,
             cgOnScreenFloatingWindows: floatingCount,
