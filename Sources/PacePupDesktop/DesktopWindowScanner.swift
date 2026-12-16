@@ -22,24 +22,20 @@ public struct PerchableWindowSurface: Sendable, Equatable, Identifiable {
 public enum DesktopWindowScanner {
     @MainActor
     static func localSurfaces() -> (protected: Bool, overlay: Bool) {
-        let front = NSWorkspace.shared.frontmostApplication
-        var sensitive = DesktopSurfacePolicy.protectedApp(bundle: front?.bundleIdentifier, owner: front?.localizedName)
-        var overlay = false
+        let frontmost = NSWorkspace.shared.frontmostApplication.map {
+            SurfaceProcess(bundle: $0.bundleIdentifier, owner: $0.localizedName)
+        }
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                   kCGNullWindowID) as? [[String: Any]] ?? []
         var seen = Set<pid_t>()
-        for entry in windows {
+        let onscreen = windows.compactMap { entry -> SurfaceProcess? in
             guard let pid = entry[kCGWindowOwnerPID as String] as? pid_t,
-                  seen.insert(pid).inserted else { continue }
+                  seen.insert(pid).inserted else { return nil }
             let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
             let owner = entry[kCGWindowOwnerName as String] as? String
-            if DesktopSurfacePolicy.isOverlay(bundle: bundle, owner: owner) {
-                overlay = true
-            } else if DesktopSurfacePolicy.protectedApp(bundle: bundle, owner: owner) {
-                sensitive = true
-            }
+            return SurfaceProcess(bundle: bundle, owner: owner)
         }
-        return (sensitive, overlay)
+        return DesktopSurfacePolicy.classifyLocalSurfaces(frontmost: frontmost, onscreen: onscreen)
     }
 
     /// Converts a Quartz window bounds rect (top-left origin of primary display)
