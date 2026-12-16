@@ -1,3 +1,4 @@
+import PacePupDesktop
 import AppKit
 import Observation
 import SwiftUI
@@ -81,6 +82,21 @@ private struct DesktopGeneralSettingsTab: View {
                     )
                 )
                 .disabled(!prefs.desktopEnabled)
+            }
+
+            Section {
+                let korean = Locale.preferredLanguages.first?.hasPrefix("ko") == true
+                Picker(korean ? "MacPilot 연동" : "MacPilot reactions", selection: Binding(
+                    get: { prefs.macPilotCompanionMode },
+                    set: { coordinator.setCompanionMode($0) }
+                )) {
+                    Text(korean ? "끄기" : "Off").tag(MacPilotCompanionMode.off)
+                    Text(korean ? "절제" : "Subtle").tag(MacPilotCompanionMode.subtle)
+                    Text(korean ? "활기" : "Lively").tag(MacPilotCompanionMode.lively)
+                }.pickerStyle(.segmented)
+                Text(korean ? "연동을 꺼도 캐릭터는 항상 작업 영역을 피하고 승인 중에는 숨습니다."
+                            : "Even when off, pups always avoid work areas and hide during approvals.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
             Section("데스크톱 및 시스템") {

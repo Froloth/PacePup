@@ -1,3 +1,4 @@
+import Carbon.HIToolbox
 import AppKit
 import CoreGraphics
 import Foundation
@@ -15,6 +16,7 @@ final class LivePupInstance {
     var facingRight: Bool = true
 
     // Drag & pendulum physics
+    var movement = PupBehaviorPlanner.MovementCooldown()
     var isDragging: Bool = false
     var dragSamples: [(time: TimeInterval, point: CGPoint)] = []
     var lastDragPoint: CGPoint = .zero
@@ -103,6 +105,163 @@ final class LivePupInstance {
 public final class DesktopStageController {
     public static let maxLiveInstances = 16
 
+    public var companionMode: MacPilotCompanionMode = .off {
+        didSet { reactions = .init(); refreshCompanionPolicy() }
+    }
+
+    private var lease = CompanionLeaseReducer()
+    private var reactions = PupBehaviorPlanner.Reactions()
+    private var expiry: Task<Void, Never>?
+    private var interactionGeneration: UInt64 = 0 {
+        didSet {
+            guard oldValue != interactionGeneration else { return }
+            axTextScanner.invalidate()
+            axTextScanner = BackgroundAXTextScanner()
+        }
+    }
+    private var effectivePolicy = CompanionStagePolicy()
+    private var local = (protected: false, overlay: false)
+    private var nextSurfaceCheck: UInt64 = 0
+    private var freshAfter: UInt64 = 0
+
+    public var allowsManualAntics: Bool { effectivePolicy.allowsTextScanning }
+
+    public func receiveCompanion(_ frame: CompanionFrame?) {
+        let now = CompanionClock.now
+        if let frame {
+            guard frame.issuedMs >= freshAfter, lease.accept(frame, now: now) else { return }
+        } else {
+            lease.reset()
+            reactions = .init()
+        }
+        expiry?.cancel()
+        if let frame, frame.ttlMs > 0 {
+            let remaining = frame.ttlMs - (now - frame.issuedMs)
+            expiry = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(remaining))
+                guard !Task.isCancelled else { return }
+                self?.refreshCompanionPolicy()
+            }
+        }
+        refreshCompanionPolicy()
+    }
+
+    private func refreshCompanionPolicy() {
+        let now = CompanionClock.now
+        if now >= nextSurfaceCheck {
+            local = DesktopWindowScanner.localSurfaces()
+            if !effectivePolicy.allowsTextScanning && !effectivePolicy.hidden {
+                cachedPlayfields = DockAndScreenLayout.allResolvedPlayfields()
+            }
+            nextSurfaceCheck = now + 500
+        }
+        lease.expire(at: now)
+        let primaryHeight = lease.frame == nil ? 0 : NSScreen.screens.first?.frame.height ?? 0
+        let next = lease.policy(localProtected: local.protected || IsSecureEventInputEnabled(),
+                                overlay: local.overlay, primaryHeight: primaryHeight)
+        let enteringRestriction = effectivePolicy.allowsTextScanning && !next.allowsTextScanning
+        let changed = effectivePolicy.transition(to: next, generation: &interactionGeneration)
+        if changed {
+            lootStage.yieldsToOverlay = next.yieldLevel
+            RealDesktopAndDockBridge.shared.hidingSuspended = !next.allowsTextScanning
+            if next.allowsTextScanning {
+                for inst in instances.values { inst.panel.canvasView.showsCompanionBubble = false }
+            } else {
+                cachedWindows.removeAll()
+                cachedTextLines.removeAll()
+                if next.hidden {
+                    for inst in instances.values { inst.panel.orderOut(nil) }
+                }
+                if enteringRestriction {
+                    returnAllCarriedAndStashedLoot()
+                    cachedPlayfields = DockAndScreenLayout.allResolvedPlayfields()
+                }
+                for inst in instances.values {
+                    inst.clearAllPerches()
+                    inst.velocity = .zero
+                    inst.routine = .cozySit(remaining: 2)
+                    if next.hidden {
+                        inst.isDragging = false
+                        renderReaction(inst, lead: false, now: now, reduced: true)
+                    }
+                }
+            }
+        }
+
+        if !changed && next.allowsTextScanning && lease.frame == nil && reactions.pose == .calm { return }
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        reactions.update(&lease, mode: companionMode, now: now, reduceMotion: reduced)
+        if !next.allowsTextScanning || reactions.pose != .calm {
+            for id in orderedInstanceIDs {
+                guard let inst = instances[id], !inst.isDragging else { continue }
+                if !next.hidden {
+                    renderReaction(inst, lead: id == orderedInstanceIDs.first, now: now, reduced: reduced)
+                }
+                present(inst)
+            }
+        } else if changed {
+            for inst in instances.values { present(inst) }
+        }
+        if changed { refreshAllPanelHitMasks(atScreenPoint: NSEvent.mouseLocation) }
+    }
+
+    private func renderReaction(_ inst: LivePupInstance, lead: Bool, now: UInt64, reduced: Bool) {
+        var transform = PupPoseTransform()
+        let pose = lead ? reactions.pose : .calm
+        var animation: CharacterAnimationKind = .sit
+        switch pose {
+        case .calm: break
+        case .working: animation = .idle
+        case .waiting: transform.rotationDegrees = -8
+        case .watching: transform.rotationDegrees = 5
+        case .cautious: animation = .fever
+        case .celebrating: animation = .happy
+        case .startled: animation = .dangle
+        case .lying: transform.scaleY = 0.64
+        }
+        if lead, !reduced, let start = reactions.hopStarted, now - start < 420 {
+            transform.hopOffsetY = 10 * sin(.pi * Double(now - start) / 420)
+        }
+        let canvas = inst.panel.canvasView
+        canvas.showsCompanionBubble = lead && reactions.showsBubble
+        transform.accentHex = inst.pack.manifest.palette.accentHex
+        guard inst.currentAnimation != animation || canvas.poseTransform != transform ||
+                canvas.carriedLootVisual != nil else { return }
+        inst.currentAnimation = animation
+        inst.frameCursor = 0
+        renderInstanceFrame(inst, transform: transform)
+    }
+
+    private func present(_ inst: LivePupInstance) {
+        var safe = true
+        if !effectivePolicy.hidden && !effectivePolicy.allowsTextScanning && !inst.isDragging {
+            let panel = CGRect(origin: inst.position, size: inst.panel.frame.size)
+            let displays = cachedPlayfields.map(\.walkableFrame)
+            if let target = CompanionAvoidance.placement(panel: panel, displays: displays, avoid: effectivePolicy.avoid) {
+                if target != panel {
+                    // When targets keep moving, stay hidden instead of chasing them.
+                    guard inst.movement.allowMovement(now: CompanionClock.now) else {
+                        inst.panel.orderOut(nil)
+                        return
+                    }
+                    if !CompanionAvoidance.safePath(from: panel, to: target, displays: displays, avoid: effectivePolicy.avoid) {
+                        inst.panel.orderOut(nil)
+                    }
+                    inst.position = target.origin
+                    inst.panel.setFrameOrigin(target.origin)
+                }
+            } else {
+                safe = false
+            }
+        }
+        inst.panel.present(enabled: spaceConfiguration.isEnabled, policy: effectivePolicy, safe: safe)
+    }
+
+    private func acceptsScan(_ generation: UInt64) -> Bool {
+        spaceConfiguration.isEnabled && spaceConfiguration.textLinePerchingEnabled &&
+            effectivePolicy.acceptsScan(generation, current: interactionGeneration)
+    }
+
     private let packRepository: CharacterPackRepository
     private var instances: [String: LivePupInstance] = [:]
     private var orderedInstanceIDs: [String] = []
@@ -117,7 +276,7 @@ public final class DesktopStageController {
     private var playfieldScanCooldown: Double = 0
     private var cachedWindows: [PerchableWindowSurface] = []
     private var windowScanCooldown: Double = 0.8
-    private let axTextScanner = BackgroundAXTextScanner()
+    private var axTextScanner = BackgroundAXTextScanner()
     private var cachedTextLines: [PerchableTextLineSurface] = []
     private var textLineScanCooldown: Double = 0.15
     private var isTextLineScanInFlight: Bool = false
@@ -155,6 +314,7 @@ public final class DesktopStageController {
         }
         installSystemObservers()
         installMouseHitTestMonitors()
+        refreshCompanionPolicy()
         setActiveCharacters(initialCharacterIDs)
         updateTickLoopState()
     }
@@ -280,11 +440,7 @@ public final class DesktopStageController {
         for instID in orderedInstanceIDs {
             if let inst = instances[instID] {
                 inst.panel.applySpaceConfiguration(spaceConfiguration)
-                if spaceConfiguration.isEnabled {
-                    inst.panel.orderFrontRegardless()
-                } else {
-                    inst.panel.orderOut(nil)
-                }
+                present(inst)
             }
         }
         updateTickLoopState()
@@ -293,6 +449,7 @@ public final class DesktopStageController {
     /// Spawns an additional friend parachuting down from a random X at the top of the active screen (up to 16).
     @discardableResult
     public func spawnExtraFriend(characterID: String? = nil) -> String? {
+        guard effectivePolicy.allowsTextScanning else { return nil }
         guard orderedInstanceIDs.count < Self.maxLiveInstances else { return nil }
         let allPacks = packRepository.allPacks
         guard !allPacks.isEmpty else { return nil }
@@ -332,6 +489,7 @@ public final class DesktopStageController {
 
     /// Lifts all active pups to the top of their screen so they parachute down onto visible editor code shelves or floor!
     public func parachuteDropAll() {
+        guard effectivePolicy.allowsTextScanning else { return }
         let walkable = primaryActivePlayfield().walkableFrame
         let (panelSize, spritePts) = panelDimensions(for: spaceConfiguration.pupScale)
         let count = max(1, orderedInstanceIDs.count)
@@ -376,9 +534,7 @@ public final class DesktopStageController {
                 swaySeed: Double.random(in: 0...(2 * .pi))
             )
             inst.panel.setFrameOrigin(inst.position)
-            if spaceConfiguration.isEnabled {
-                inst.panel.orderFrontRegardless()
-            }
+            present(inst)
         }
 
         // If `cachedTextLines` wasn't populated yet on this Space, scan immediately and steer top-descending pups over real code lines!
@@ -386,6 +542,7 @@ public final class DesktopStageController {
             let primaryHeight = NSScreen.screens.first?.frame.height ?? walkable.height
             let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
             let selfPID = ProcessInfo.processInfo.processIdentifier
+            let generation = interactionGeneration
             let scanner = axTextScanner
             Task { [weak self] in
                 let fresh = await scanner.scanVisibleTextLines(
@@ -396,7 +553,7 @@ public final class DesktopStageController {
                     pupSize: spritePts
                 )
                 await MainActor.run { [weak self] in
-                    guard let self, !fresh.isEmpty else { return }
+                    guard let self, self.acceptsScan(generation), !fresh.isEmpty else { return }
                     self.cachedTextLines = fresh
                     let shelves = fresh.filter {
                         $0.isBlockTopShelf && !$0.isNearActiveCaret && $0.appKitFrame.width >= max(96.0, spritePts * 1.15)
@@ -436,7 +593,7 @@ public final class DesktopStageController {
         let instID = "\(characterID)-\(nextInstanceSerial)"
         nextInstanceSerial += 1
 
-        let initialRoutine = PupRoutine.parachuteDrop(
+        let initialRoutine: PupRoutine = !effectivePolicy.allowsTextScanning ? .cozySit(remaining: 2) : .parachuteDrop(
             releaseDelay: releaseDelay,
             deployProgress: 0.35,
             swaySeed: Double.random(in: 0...(2 * .pi))
@@ -460,14 +617,12 @@ public final class DesktopStageController {
         renderInstanceFrame(
             instance,
             transform: PupPoseTransform(
-                showsParachute: releaseDelay <= 0.05,
+                showsParachute: effectivePolicy.allowsTextScanning && releaseDelay <= 0.05,
                 parachuteDeployProgress: 0.5,
                 accentHex: pack.manifest.palette.accentHex
             )
         )
-        if spaceConfiguration.isEnabled {
-            instance.panel.orderFrontRegardless()
-        }
+        present(instance)
         instances[instID] = instance
         orderedInstanceIDs.append(instID)
         updateTickLoopState()
@@ -485,6 +640,7 @@ public final class DesktopStageController {
     }
 
     public func applySpaceConfiguration(_ config: DesktopSpaceConfiguration) {
+        interactionGeneration += 1
         self.spaceConfiguration = config
         if !config.textLinePerchingEnabled {
             cachedTextLines.removeAll()
@@ -513,11 +669,7 @@ public final class DesktopStageController {
             inst.panel.setFrame(NSRect(origin: inst.position, size: panelSize), display: true)
             inst.panel.applySpaceConfiguration(config)
             renderInstanceFrame(inst, transform: inst.panel.canvasView.poseTransform)
-            if config.isEnabled {
-                inst.panel.orderFrontRegardless()
-            } else {
-                inst.panel.orderOut(nil)
-            }
+            present(inst)
         }
         lootStage.applySpaceConfiguration(config)
         refreshAllPanelHitMasks(atScreenPoint: NSEvent.mouseLocation)
@@ -527,6 +679,7 @@ public final class DesktopStageController {
     public func updateVitalInput(_ input: DesktopVitalInput) {
         let prevMode = latestVitalInput.mode
         latestVitalInput = input
+        guard effectivePolicy.allowsTextScanning else { return }
 
         if input.mode != prevMode {
             for instID in orderedInstanceIDs {
@@ -558,6 +711,7 @@ public final class DesktopStageController {
 
     /// Launches one pup (or a random active pup) on an aerial propeller flight, flying directly to a real `~/Desktop` icon if available!
     public func triggerPropellerFlight(instanceID: String? = nil, snatchDesktopIcon: Bool = true) {
+        guard effectivePolicy.allowsTextScanning else { return }
         guard let inst = pickTargetInstance(preferredID: instanceID) else { return }
         let pf = DockAndScreenLayout.playfield(
             containing: inst.position,
@@ -603,6 +757,7 @@ public final class DesktopStageController {
 
     /// Walks/climbs one pup (never teleports!) directly to a live `AXUIElement` Dock icon coordinate to dig or pluck it!
     public func triggerDockMischief(instanceID: String? = nil, preferPluck: Bool? = nil) {
+        guard effectivePolicy.allowsTextScanning else { return }
         guard let inst = pickTargetInstance(preferredID: instanceID) else { return }
         if cachedPlayfields.isEmpty {
             cachedPlayfields = DockAndScreenLayout.allResolvedPlayfields()
@@ -649,6 +804,7 @@ public final class DesktopStageController {
 
     /// Sends a pup to fly up to a real `~/Desktop` file (`bla`, etc.), pick it up off the wallpaper, and haul it away!
     public func triggerCarryDesktopIcon(instanceID: String? = nil) {
+        guard effectivePolicy.allowsTextScanning else { return }
         guard let inst = pickTargetInstance(preferredID: instanceID) else { return }
         if let existing = inst.carriedLoot {
             stashPupCarriedLoot(inst, item: existing)
@@ -665,6 +821,7 @@ public final class DesktopStageController {
     /// Sends a pup to pluck a visible word/token non-destructively from an active editor (`Xcode`, `Notes`, `TextEdit`)!
     /// If perched on a text line, tugs a word right out of that line; otherwise flies up via propeller to swoop a word!
     public func triggerTextTokenSnatch(instanceID: String? = nil) {
+        guard effectivePolicy.allowsTextScanning else { return }
         guard let inst = pickTargetInstance(preferredID: instanceID) else { return }
         if let existing = inst.carriedLoot {
             stashPupCarriedLoot(inst, item: existing)
@@ -789,6 +946,8 @@ public final class DesktopStageController {
     }
 
     private func stepSimulation() {
+        refreshCompanionPolicy()
+        guard spaceConfiguration.isEnabled, effectivePolicy.allowsTextScanning, reactions.pose == .calm else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let dt = min(0.08, max(0.001, now - lastTickTime))
         lastTickTime = now
@@ -1524,6 +1683,7 @@ public final class DesktopStageController {
         mustStayOnCurrentLine: Bool,
         avoidNearCaret: Bool
     ) {
+        guard effectivePolicy.allowsTextScanning else { return }
         if cachedPlayfields.isEmpty {
             cachedPlayfields = DockAndScreenLayout.allResolvedPlayfields()
         }
@@ -1538,6 +1698,7 @@ public final class DesktopStageController {
         let isDarkApp = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let existingLines = cachedTextLines
         let instID = inst.instanceID
+        let generation = interactionGeneration
         let scanner = axTextScanner
 
         Task { [weak self] in
@@ -1551,6 +1712,7 @@ public final class DesktopStageController {
                     pupSize: spritePts
                 )
             }
+            guard self?.acceptsScan(generation) == true else { return }
             let candidatePool = mustStayOnCurrentLine
                 ? lines.filter { $0.id == preferredLineID }
                 : lines
@@ -1571,6 +1733,7 @@ public final class DesktopStageController {
 
             await MainActor.run { [weak self] in
                 guard let self,
+                      self.acceptsScan(generation), self.spaceConfiguration.textSnatchMischiefEnabled,
                       let liveInst = self.instances[instID],
                       !liveInst.isDragging,
                       liveInst.carriedLoot == nil else {
@@ -1618,6 +1781,7 @@ public final class DesktopStageController {
     // MARK: - Native `AXTextArea` / `AXTextField` Text-Line Landing & Live Scroll Tracking
 
     private func requestImmediateTextLineScan() {
+        guard effectivePolicy.allowsTextScanning else { return }
         guard spaceConfiguration.textLinePerchingEnabled else { return }
         textLineScanCooldown = 0
     }
@@ -1635,6 +1799,7 @@ public final class DesktopStageController {
         let unionWalkable = cachedPlayfields.reduce(cachedPlayfields[0].walkableFrame) { $0.union($1.walkableFrame) }
         let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let selfPID = ProcessInfo.processInfo.processIdentifier
+        let generation = interactionGeneration
         let scanner = axTextScanner
 
         Task { [weak self] in
@@ -1648,9 +1813,8 @@ public final class DesktopStageController {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isTextLineScanInFlight = false
-                if self.spaceConfiguration.textLinePerchingEnabled {
-                    self.cachedTextLines = surfaces
-                }
+                guard self.acceptsScan(generation) else { return }
+                self.cachedTextLines = surfaces
             }
         }
     }
@@ -1677,6 +1841,7 @@ public final class DesktopStageController {
         let unionWalkable = cachedPlayfields.reduce(cachedPlayfields[0].walkableFrame) { $0.union($1.walkableFrame) }
         let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let selfPID = ProcessInfo.processInfo.processIdentifier
+        let generation = interactionGeneration
         let scanner = axTextScanner
 
         Task { [weak self] in
@@ -1691,7 +1856,7 @@ public final class DesktopStageController {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isActiveTextTrackInFlight = false
-                guard self.spaceConfiguration.textLinePerchingEnabled else { return }
+                guard self.acceptsScan(generation) else { return }
 
                 for instID in self.orderedInstanceIDs {
                     guard let inst = self.instances[instID],
@@ -2703,7 +2868,7 @@ public final class DesktopStageController {
         }
 
         inst.panel.canvasView.onDragBegan = { [weak self, weak inst] screenPt in
-            guard let self, let inst else { return }
+            guard let self, let inst, !self.effectivePolicy.clickThrough, !self.spaceConfiguration.clickThroughEnabled else { return }
             inst.isDragging = true
             inst.clearAllPerches()
             inst.isUserDropFall = false
@@ -2733,7 +2898,7 @@ public final class DesktopStageController {
         }
 
         inst.panel.canvasView.onDragMoved = { [weak self, weak inst] screenPt in
-            guard let self, let inst else { return }
+            guard let self, let inst, inst.isDragging, !self.effectivePolicy.hidden else { return }
             let now = ProcessInfo.processInfo.systemUptime
             let dx = screenPt.x - inst.lastDragPoint.x
             let dy = screenPt.y - inst.lastDragPoint.y
@@ -2764,8 +2929,13 @@ public final class DesktopStageController {
         }
 
         inst.panel.canvasView.onDragEnded = { [weak self, weak inst] screenPt in
-            guard let self, let inst else { return }
+            guard let self, let inst, inst.isDragging else { return }
             inst.isDragging = false
+            guard self.effectivePolicy.allowsTextScanning else {
+                self.present(inst)
+                self.refreshAllPanelHitMasks(atScreenPoint: screenPt)
+                return
+            }
             inst.isUserDropFall = true
             // Guarantee ALL wall/flight/Dock routines are cleared so airborne gravity always drops the pup!
             switch inst.routine {
@@ -2794,7 +2964,14 @@ public final class DesktopStageController {
         }
 
         inst.panel.canvasView.onSingleClick = { [weak self, weak inst] in
-            guard let self, let inst else { return }
+            guard let self, let inst, !self.effectivePolicy.clickThrough, !self.spaceConfiguration.clickThroughEnabled else { return }
+            guard self.effectivePolicy.allowsTextScanning else {
+                inst.currentAnimation = .happy
+                self.renderInstanceFrame(inst, transform: .identity)
+                self.onPetInteraction?(charID)
+                self.present(inst)
+                return
+            }
             // Clicking a pup while it is on a wall makes it lose grip and fall off inward!
             switch inst.routine {
             case .wallClimb(let side, _), .wallPeek(let side, _), .wallSlide(let side):
@@ -2852,12 +3029,12 @@ public final class DesktopStageController {
     /// Dynamically toggles `NSPanel.ignoresMouseEvents` per pixel using the character's 64x64 alpha silhouette mask
     /// so transparent rectangular padding, ground shadows, and particle effects NEVER block clicks on apps behind PacePup.
     public func refreshAllPanelHitMasks(atScreenPoint mousePt: CGPoint) {
-        let forceClickThrough = spaceConfiguration.clickThroughEnabled
+        let forceClickThrough = effectivePolicy.clickThrough || spaceConfiguration.clickThroughEnabled
         let (panelSize, _) = panelDimensions(for: spaceConfiguration.pupScale)
 
         for instID in orderedInstanceIDs {
             guard let inst = instances[instID] else { continue }
-            if forceClickThrough {
+            if forceClickThrough && !inst.isDragging {
                 if !inst.panel.ignoresMouseEvents {
                     inst.panel.ignoresMouseEvents = true
                 }
@@ -2920,18 +3097,32 @@ public final class DesktopStageController {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
+                self?.freshAfter = CompanionClock.now
+                self?.nextSurfaceCheck = 0
+                self?.receiveCompanion(nil)
                 self?.handleSpaceOrDisplayTransition()
             }
         }
-        workspaceObservers = [spaceObs, wakeObs]
+        let activated = wsCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                                             object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.nextSurfaceCheck = 0
+                self?.refreshCompanionPolicy()
+            }
+        }
+        workspaceObservers = [spaceObs, wakeObs, activated]
 
         let screenObs = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
+                self?.freshAfter = CompanionClock.now
+                self?.nextSurfaceCheck = 0
+                self?.lease.screenChanged()
+                self?.refreshCompanionPolicy()
                 self?.handleSpaceOrDisplayTransition()
             }
         }
@@ -2939,6 +3130,7 @@ public final class DesktopStageController {
     }
 
     private func handleSpaceOrDisplayTransition() {
+        interactionGeneration += 1
         guard spaceConfiguration.isEnabled else { return }
         recallAllPluckedTextTokens(instantUnmask: true)
         cachedPlayfields = DockAndScreenLayout.allResolvedPlayfields()
@@ -2957,7 +3149,7 @@ public final class DesktopStageController {
             inst.position.y = max(floorY, min(inst.position.y, walkable.maxY - panelSize.height))
             inst.panel.setFrameOrigin(inst.position)
             inst.panel.applySpaceConfiguration(spaceConfiguration)
-            inst.panel.orderFrontRegardless()
+            present(inst)
         }
     }
 }

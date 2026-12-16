@@ -18,8 +18,8 @@ mkdir -p "$APP_BUNDLE/Contents/Resources"
 swift build -c release --build-system native --product pacepup
 cp "$BIN_DIR/pacepup" "$APP_BUNDLE/Contents/MacOS/pacepup-cli"
 
-swift build -c release --build-system native --product PacePup
-cp "$BIN_DIR/PacePup" "$APP_BUNDLE/Contents/MacOS/PacePup"
+swift build -c release --build-system native --product PacePupApp
+cp "$BIN_DIR/PacePupApp" "$APP_BUNDLE/Contents/MacOS/PacePup"
 chmod +x "$APP_BUNDLE/Contents/MacOS/PacePup" "$APP_BUNDLE/Contents/MacOS/pacepup-cli"
 
 if [ -d "$CHARACTERS_SRC/packs" ]; then

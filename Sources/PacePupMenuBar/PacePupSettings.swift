@@ -1,3 +1,4 @@
+import PacePupDesktop
 import Foundation
 
 public enum MenuBarRunnerStyle: String, Codable, Sendable, CaseIterable, Identifiable {
@@ -43,6 +44,7 @@ public struct MenuBarMetricsDisplayConfig: Codable, Sendable, Equatable {
 }
 
 public struct PersistedAppPreferences: Codable, Sendable, Equatable {
+    public var macPilotCompanionMode: MacPilotCompanionMode
     public var primaryCharacterID: String
     public var activeDesktopCharacterIDs: [String]
     public var desktopEnabled: Bool
@@ -59,6 +61,7 @@ public struct PersistedAppPreferences: Codable, Sendable, Equatable {
     public var textSnatchMischiefEnabled: Bool
 
     public init(
+        macPilotCompanionMode: MacPilotCompanionMode = .off,
         primaryCharacterID: String = "boksili",
         activeDesktopCharacterIDs: [String] = ["boksili", "leo", "pipo", "momo"],
         desktopEnabled: Bool = true,
@@ -74,6 +77,7 @@ public struct PersistedAppPreferences: Codable, Sendable, Equatable {
         textLinePerchingEnabled: Bool = true,
         textSnatchMischiefEnabled: Bool = true
     ) {
+        self.macPilotCompanionMode = macPilotCompanionMode
         self.primaryCharacterID = primaryCharacterID
         self.activeDesktopCharacterIDs = activeDesktopCharacterIDs
         self.desktopEnabled = desktopEnabled
@@ -93,6 +97,7 @@ public struct PersistedAppPreferences: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = Self()
+        macPilotCompanionMode = try c.decodeIfPresent(MacPilotCompanionMode.self, forKey: .macPilotCompanionMode) ?? .off
         self.primaryCharacterID = try c.decodeIfPresent(String.self, forKey: .primaryCharacterID) ?? defaults.primaryCharacterID
         self.activeDesktopCharacterIDs = try c.decodeIfPresent([String].self, forKey: .activeDesktopCharacterIDs) ?? defaults.activeDesktopCharacterIDs
         self.desktopEnabled = try c.decodeIfPresent(Bool.self, forKey: .desktopEnabled) ?? defaults.desktopEnabled

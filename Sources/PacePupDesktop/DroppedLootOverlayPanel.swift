@@ -169,6 +169,7 @@ public final class StashedDesktopLootEntry {
         p.becomesKeyOnlyIfNeeded = true
         p.level = PupCompanionPanel.companionWindowLevel
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        p.setAccessibilityElement(false)
         p.ignoresMouseEvents = true
 
         let view = DroppedLootCanvasView(frame: NSRect(origin: .zero, size: size))
@@ -209,6 +210,17 @@ public final class DesktopLootStageManager {
 
     public init() {}
 
+    var yieldsToOverlay = false {
+        didSet {
+            for entry in stashedEntries { entry.panel.level = level }
+            for mask in textMaskSlots { mask.panel.level = .init(rawValue: level.rawValue - 1) }
+        }
+    }
+
+    private var level: NSWindow.Level {
+        yieldsToOverlay ? .init(rawValue: NSWindow.Level.floating.rawValue - 1) : PupCompanionPanel.companionWindowLevel
+    }
+
     public var hasActiveTextMasks: Bool {
         !textMaskSlots.isEmpty
     }
@@ -243,7 +255,8 @@ public final class DesktopLootStageManager {
         p.isFloatingPanel = true
         p.becomesKeyOnlyIfNeeded = true
         // Sit just below the companion pups so pups walking over the slot render in front of the gap!
-        p.level = NSWindow.Level(rawValue: PupCompanionPanel.companionWindowLevel.rawValue - 1)
+        p.level = NSWindow.Level(rawValue: level.rawValue - 1)
+        p.setAccessibilityElement(false)
         p.ignoresMouseEvents = true
 
         var behavior: NSWindow.CollectionBehavior = [.stationary, .ignoresCycle]
@@ -299,6 +312,7 @@ public final class DesktopLootStageManager {
         let entry = StashedDesktopLootEntry(item: item, position: screenOrigin, lifetime: 0.5)
         applyConfiguration(spaceConfig, to: entry)
         if spaceConfig.isEnabled {
+            entry.panel.level = level
             entry.panel.orderFrontRegardless()
         }
         stashedEntries.append(entry)
@@ -326,6 +340,7 @@ public final class DesktopLootStageManager {
         }
         applyConfiguration(spaceConfig, to: entry)
         if spaceConfig.isEnabled {
+            entry.panel.level = level
             entry.panel.orderFrontRegardless()
         }
         stashedEntries.append(entry)
@@ -371,6 +386,7 @@ public final class DesktopLootStageManager {
         for entry in stashedEntries {
             applyConfiguration(config, to: entry)
             if config.isEnabled {
+                entry.panel.level = level
                 entry.panel.orderFrontRegardless()
             } else {
                 entry.panel.orderOut(nil)

@@ -102,6 +102,10 @@ public struct PupPoseTransform: Sendable, Equatable {
 
 @MainActor
 public final class PupCanvasView: NSView {
+    var showsCompanionBubble = false {
+        didSet { if oldValue != showsCompanionBubble { needsDisplay = true } }
+    }
+
     public var spriteImage: CGImage? {
         didSet { needsDisplay = true }
     }
@@ -277,6 +281,14 @@ public final class PupCanvasView: NSView {
         let spriteRect = currentSpriteRect()
         let pivot = currentRotationPivot(for: spriteRect)
 
+        if showsCompanionBubble {
+            let badge = NSRect(x: bounds.midX - 15, y: bounds.maxY - 32, width: 30, height: 26)
+            NSColor.controlBackgroundColor.setFill()
+            NSBezierPath(roundedRect: badge, xRadius: 12, yRadius: 12).fill()
+            ("♥" as NSString).draw(at: CGPoint(x: badge.minX + 8, y: badge.minY + 3),
+                                   withAttributes: [.font: NSFont.systemFont(ofSize: 16), .foregroundColor: NSColor.systemPink])
+        }
+
         // Ground/edge Dock digging or icon-plucking effects anchored to the Dock seam
         if poseTransform.dockMischief != .none {
             PropellerAndMischiefRenderer.drawDockMischiefBehindSprite(
@@ -370,6 +382,7 @@ public final class PupCompanionPanel: NSPanel {
             backing: .buffered,
             defer: false
         )
+        setAccessibilityElement(false)
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
@@ -389,6 +402,17 @@ public final class PupCompanionPanel: NSPanel {
         applySpaceConfiguration(.init())
     }
 
+    func present(enabled: Bool, policy: CompanionStagePolicy, safe: Bool) {
+        let targetLevel = policy.yieldLevel ? NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue - 1) : Self.companionWindowLevel
+        if level != targetLevel { level = targetLevel }
+        if policy.clickThrough { ignoresMouseEvents = true }
+        if enabled && !policy.hidden && safe {
+            if !isVisible { orderFrontRegardless() }
+        } else if isVisible {
+            orderOut(nil)
+        }
+    }
+
     public override var canBecomeKey: Bool { false }
     public override var canBecomeMain: Bool { false }
 
@@ -405,7 +429,6 @@ public final class PupCompanionPanel: NSPanel {
             behavior.insert(.fullScreenDisallowsTiling)
         }
         collectionBehavior = behavior
-        level = Self.companionWindowLevel
         hidesOnDeactivate = false
         if config.clickThroughEnabled {
             ignoresMouseEvents = true

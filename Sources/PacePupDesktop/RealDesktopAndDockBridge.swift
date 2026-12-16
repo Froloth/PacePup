@@ -47,7 +47,19 @@ public struct RealDesktopIconItem: Sendable, Equatable {
     }
 }
 
-private struct MischiefRestoreJournal: Codable {
+struct MischiefRestoreJournal: Codable {
+    mutating func restore(path: String? = nil, unhide: (String) throws -> Void) {
+        desktopFiles.removeAll { record in
+            if let path, record.fullPath != path { return false }
+            do {
+                try unhide(record.fullPath)
+                return true
+            } catch {
+                return false
+            }
+        }
+    }
+
     struct DesktopFileRecord: Codable {
         var fullPath: String
         var itemName: String
@@ -66,6 +78,8 @@ private struct MischiefRestoreJournal: Codable {
 public final class RealDesktopAndDockBridge {
     public static let shared = RealDesktopAndDockBridge()
 
+    var hidingSuspended = false
+    private var journalReadable = true
     private var journal = MischiefRestoreJournal()
     private let journalURL: URL
     private var cachedDesktopItems: [RealDesktopIconItem] = []
@@ -195,8 +209,9 @@ public final class RealDesktopAndDockBridge {
     }
 
     public func pickUpRealDesktopFile(_ item: RealDesktopIconItem) -> Bool {
+        guard journalReadable, !hidingSuspended else { return false }
         var url = URL(fileURLWithPath: item.fullPath)
-        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        guard (try? url.resourceValues(forKeys: [.isHiddenKey]).isHidden) == false else { return false }
 
         if !journal.desktopFiles.contains(where: { $0.fullPath == item.fullPath }) {
             journal.desktopFiles.append(
@@ -207,7 +222,10 @@ public final class RealDesktopAndDockBridge {
                     originalQuartzY: Int(round(item.quartzPosition.y))
                 )
             )
-            saveJournal()
+            guard saveJournal() else {
+                journal.desktopFiles.removeLast()
+                return false
+            }
         }
 
         do {
@@ -221,28 +239,20 @@ public final class RealDesktopAndDockBridge {
     }
 
     public func dropRealDesktopFile(fullPath: String, itemName: String, atAppKitPoint pt: CGPoint) {
-        // Unhide file via pure POSIX/Foundation resource values (never invokes Finder AppleEvents!)
-        var url = URL(fileURLWithPath: fullPath)
-        if FileManager.default.fileExists(atPath: fullPath) {
-            var rv = URLResourceValues()
-            rv.isHidden = false
-            try? url.setResourceValues(rv)
-        }
-        journal.desktopFiles.removeAll { $0.fullPath == fullPath }
+        journal.restore(path: fullPath, unhide: Self.unhide)
         saveJournal()
     }
 
+    private nonisolated static func unhide(_ path: String) throws {
+        var url = URL(fileURLWithPath: path)
+        var values = URLResourceValues()
+        values.isHidden = false
+        try url.setResourceValues(values)
+    }
+
     public func restoreAllRealMischief(relaunchDockIfNeeded: Bool = false) {
-        for rec in journal.desktopFiles {
-            var url = URL(fileURLWithPath: rec.fullPath)
-            if FileManager.default.fileExists(atPath: rec.fullPath) {
-                var rv = URLResourceValues()
-                rv.isHidden = false
-                try? url.setResourceValues(rv)
-            }
-        }
-        journal = MischiefRestoreJournal()
-        try? FileManager.default.removeItem(at: journalURL)
+        journal.restore(unhide: Self.unhide)
+        saveJournal()
     }
 
     // MARK: - Helpers
@@ -401,20 +411,28 @@ public final class RealDesktopAndDockBridge {
         }
     }
 
-    private func saveJournal() {
-        if journal.isEmpty {
-            try? FileManager.default.removeItem(at: journalURL)
-            return
-        }
-        if let data = try? JSONEncoder().encode(journal) {
-            try? data.write(to: journalURL, options: .atomic)
+    @discardableResult
+    private func saveJournal() -> Bool {
+        guard journalReadable else { return false }
+        do {
+            if journal.isEmpty {
+                if FileManager.default.fileExists(atPath: journalURL.path) {
+                    try FileManager.default.removeItem(at: journalURL)
+                }
+            } else {
+                try JSONEncoder().encode(journal).write(to: journalURL, options: .atomic)
+            }
+            return true
+        } catch {
+            return false
         }
     }
 
     private func recoverLeftoverJournalIfNeeded() {
+        guard FileManager.default.fileExists(atPath: journalURL.path) else { return }
         guard let data = try? Data(contentsOf: journalURL),
-              let saved = try? JSONDecoder().decode(MischiefRestoreJournal.self, from: data),
-              !saved.isEmpty else {
+              let saved = try? JSONDecoder().decode(MischiefRestoreJournal.self, from: data) else {
+            journalReadable = false
             return
         }
         self.journal = saved

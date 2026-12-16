@@ -385,3 +385,70 @@ public enum PupBehaviorPlanner {
         return (sx, sy)
     }
 }
+
+extension PupBehaviorPlanner {
+    enum CompanionPose: Equatable {
+        case calm, watching, waiting, working, cautious, celebrating, startled, lying
+    }
+
+    struct MovementCooldown {
+        private var lastMovement: UInt64?
+
+        mutating func allowMovement(now: UInt64) -> Bool {
+            guard lastMovement.map({ now - $0 >= 20_000 }) ?? true else { return false }
+            lastMovement = now
+            return true
+        }
+    }
+
+    struct Reactions {
+        private var candidate = CompanionPose.calm
+        private var since: UInt64 = 0
+        private var lastBubble: UInt64?
+        private(set) var showsBubble = false
+        private(set) var pose = CompanionPose.calm
+        private(set) var hopStarted: UInt64?
+        private var lastVerification: UInt64?
+        private var acknowledgementUntil: UInt64 = 0
+
+        mutating func update(_ lease: inout CompanionLeaseReducer, mode: MacPilotCompanionMode,
+                             now: UInt64, reduceMotion: Bool) {
+            let outcome = lease.takeAcknowledgement()
+            guard mode != .off, let frame = lease.frame else {
+                candidate = .calm
+                pose = .calm
+                acknowledgementUntil = 0
+                showsBubble = false
+                hopStarted = nil
+                return
+            }
+            if mode == .lively && (outcome == .takeover || outcome == .killswitch) {
+                pose = outcome == .takeover ? .startled : .lying
+                acknowledgementUntil = now + 1400
+            }
+            let desired: CompanionPose
+            if mode == .lively && frame.risk == .caution { desired = .cautious }
+            else if frame.mode == .tutor { desired = frame.tutor?.completed == true ? .celebrating : .watching }
+            else if mode == .lively && frame.mode == .operating { desired = .working }
+            else if let start = lease.queuedSince, now - start > 5000 { desired = .waiting }
+            else { desired = .calm }
+            if desired != candidate { candidate = desired; since = now }
+            if now >= acknowledgementUntil && (now - since >= 400 || desired == .calm) {
+                if pose != desired && desired == .celebrating && mode == .lively,
+                   lastBubble.map({ now - $0 >= 30_000 }) ?? true {
+                    lastBubble = now
+                }
+                pose = desired
+            }
+            showsBubble = pose == .celebrating && (lastBubble.map { now - $0 < 1400 } ?? false)
+            if reduceMotion || frame.mode != .tutor || desired == .cautious { hopStarted = nil }
+            if let verified = lease.verifiedAt, verified != lastVerification,
+               now - verified >= 400 {
+                lastVerification = verified
+                if frame.mode == .tutor && !reduceMotion && desired != .cautious && now - verified < 1000 {
+                    hopStarted = now
+                }
+            }
+        }
+    }
+}

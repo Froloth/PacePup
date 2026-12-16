@@ -37,3 +37,11 @@ PacePupDesktop  \
 5. **`PacePupApp` & `PacePupCLI`**
    - `PacePupApp` boots in `.accessory` activation policy (`LSUIElement = true`) and exposes deterministic verification flags (`--verify-spaces-json`, `--render-dashboard-snapshot`, `--render-vital-showcase`).
    - `PacePupCLI` (`pacepup`) provides terminal access to live telemetry, pack discovery, and vital-state simulation.
+
+## MacPilot companion v1
+
+PacePup runs independently. The menu bar coordinator starts a read-only Unix socket client for `~/Library/Application Support/mac-cu/companion-v1.sock`. The receiver checks the parent and socket permissions, peer UID and audit-token signing identity before accepting length-prefixed JSON. It sends no handshake or acknowledgements. The sender must refresh active frames before their 3,000 ms deadline using host continuous time. Steady idle uses zero TTL and no geometry.
+
+The desktop stage applies local protection and authenticated safety constraints even when reactions are off. It suspends text reads and file hiding, restores loot and clears masks on entry. Every scan captures a generation, and the stage rejects results from earlier generations. Local checks also run when no sender is available. Text scanning skips all sheets because a sheet can acquire secure descendants after discovery.
+
+The Desktop settings tab offers Off (default), Subtle (Tutor and waiting cues) and Lively (additional operating, caution and return cues). Approval, protected and foreground modes hide the desktop panels immediately in every setting. Companion placement uses logical points within individual displays. When a target moves again during the displacement cooldown, a pup that cannot stay safely in place hides until it can return.

@@ -13,7 +13,7 @@ let package = Package(
         .library(name: "PacePupPackKit", targets: ["PacePupPackKit"]),
         .library(name: "PacePupDesktop", targets: ["PacePupDesktop"]),
         .library(name: "PacePupMenuBar", targets: ["PacePupMenuBar"]),
-        .executable(name: "PacePup", targets: ["PacePupApp"]),
+        .executable(name: "PacePupApp", targets: ["PacePupApp"]),
         .executable(name: "pacepup", targets: ["PacePupCLI"])
     ],
     targets: [
@@ -78,7 +78,7 @@ let package = Package(
         ),
         .testTarget(
             name: "PacePupDesktopTests",
-            dependencies: ["PacePupDesktop"]
+            dependencies: ["PacePupDesktop", "PacePupMenuBar"]
         )
     ]
 )

@@ -13,6 +13,7 @@ public final class PacePupCoordinator {
     public let telemetryService: SystemTelemetryService
     public let desktopStage: DesktopStageController
 
+    private var receiver: MacPilotActivityReceiver?
     public var preferences: PersistedAppPreferences
     public private(set) var telemetryFrame: TelemetryFrame
     public private(set) var availablePacks: [LoadedCharacterPack] = []
@@ -58,6 +59,11 @@ public final class PacePupCoordinator {
             initialCharacterIDs: preferences.activeDesktopCharacterIDs
         )
 
+        desktopStage.companionMode = preferences.macPilotCompanionMode
+        receiver = MacPilotActivityReceiver { [weak self] frame in
+            self?.desktopStage.receiveCompanion(frame)
+        }
+        receiver?.start()
         service.onUpdate = { [weak self] frame in
             guard let self else { return }
             self.handleTelemetryUpdate(frame)
@@ -101,6 +107,7 @@ public final class PacePupCoordinator {
     }
 
     public func spawnExtraFriend(characterID: String? = nil) {
+        guard desktopStage.allowsManualAntics else { return }
         _ = desktopStage.spawnExtraFriend(characterID: characterID)
         preferences.desktopEnabled = desktopStage.spaceConfiguration.isEnabled
         preferences.activeDesktopCharacterIDs = desktopStage.activeCharacterIDs
@@ -114,6 +121,7 @@ public final class PacePupCoordinator {
     }
 
     public func parachuteDropAll() {
+        guard desktopStage.allowsManualAntics else { return }
         onRequestClosePopover?()
         if !preferences.desktopEnabled {
             setDesktopEnabled(true)
@@ -138,6 +146,12 @@ public final class PacePupCoordinator {
     public func setFollowsFullScreen(_ follows: Bool) {
         preferences.followsFullScreenApps = follows
         syncDesktopConfiguration()
+    }
+
+    public func setCompanionMode(_ mode: MacPilotCompanionMode) {
+        preferences.macPilotCompanionMode = mode
+        preferences.save()
+        desktopStage.companionMode = mode
     }
 
     public func setClickThrough(_ enabled: Bool) {
@@ -175,6 +189,7 @@ public final class PacePupCoordinator {
     }
 
     public func triggerTextTokenSnatch(instanceID: String? = nil) {
+        guard desktopStage.allowsManualAntics else { return }
         onRequestClosePopover?()
         if !preferences.desktopEnabled {
             setDesktopEnabled(true)
@@ -213,6 +228,7 @@ public final class PacePupCoordinator {
     }
 
     public func triggerPropellerFlight(instanceID: String? = nil) {
+        guard desktopStage.allowsManualAntics else { return }
         onRequestClosePopover?()
         if !preferences.desktopEnabled {
             setDesktopEnabled(true)
@@ -221,6 +237,7 @@ public final class PacePupCoordinator {
     }
 
     public func triggerDockDig(instanceID: String? = nil) {
+        guard desktopStage.allowsManualAntics else { return }
         if !preferences.desktopEnabled {
             setDesktopEnabled(true)
         }
@@ -228,6 +245,7 @@ public final class PacePupCoordinator {
     }
 
     public func triggerDockPluck(instanceID: String? = nil) {
+        guard desktopStage.allowsManualAntics else { return }
         if !preferences.desktopEnabled {
             setDesktopEnabled(true)
         }
@@ -235,6 +253,7 @@ public final class PacePupCoordinator {
     }
 
     public func triggerCarryDesktopIcon(instanceID: String? = nil) {
+        guard desktopStage.allowsManualAntics else { return }
         if !preferences.desktopEnabled {
             setDesktopEnabled(true)
         }

@@ -20,6 +20,28 @@ public struct PerchableWindowSurface: Sendable, Equatable, Identifiable {
 }
 
 public enum DesktopWindowScanner {
+    @MainActor
+    static func localSurfaces() -> (protected: Bool, overlay: Bool) {
+        let front = NSWorkspace.shared.frontmostApplication
+        var sensitive = DesktopSurfacePolicy.protectedApp(bundle: front?.bundleIdentifier, owner: front?.localizedName)
+        var overlay = false
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                  kCGNullWindowID) as? [[String: Any]] ?? []
+        var seen = Set<pid_t>()
+        for entry in windows {
+            guard let pid = entry[kCGWindowOwnerPID as String] as? pid_t,
+                  seen.insert(pid).inserted else { continue }
+            let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+            let owner = entry[kCGWindowOwnerName as String] as? String
+            if DesktopSurfacePolicy.isOverlay(bundle: bundle, owner: owner) {
+                overlay = true
+            } else if DesktopSurfacePolicy.protectedApp(bundle: bundle, owner: owner) {
+                sensitive = true
+            }
+        }
+        return (sensitive, overlay)
+    }
+
     /// Converts a Quartz window bounds rect (top-left origin of primary display)
     /// into AppKit global screen coordinates (bottom-left origin of primary display).
     public static func quartzToAppKitRect(
@@ -86,7 +108,9 @@ public enum DesktopWindowScanner {
                 if !isCovered {
                     let winID = entry[kCGWindowNumber as String] as? Int ?? 0
                     let owner = entry[kCGWindowOwnerName as String] as? String ?? ""
-                    if winID != 0 {
+                    if winID != 0, DesktopSurfacePolicy.permitsProcess(
+                        bundle: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier, owner: owner
+                    ) {
                         results.append(PerchableWindowSurface(id: winID, ownerName: owner, appKitFrame: rect))
                     }
                 }

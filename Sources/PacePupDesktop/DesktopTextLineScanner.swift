@@ -1,3 +1,4 @@
+import os
 import AppKit
 import ApplicationServices
 import CoreGraphics
@@ -534,6 +535,11 @@ public enum DesktopTextLineScanner {
 // MARK: - Off-Main-Thread Background AX Text Scanner & Active Perch Tracker
 
 actor BackgroundAXTextScanner {
+    // The main actor can stop an in-progress scan without waiting behind AX IPC.
+    private let invalidated = OSAllocatedUnfairLock(initialState: false)
+    nonisolated func invalidate() { invalidated.withLock { $0 = true } }
+    private var active: Bool { invalidated.withLock { !$0 } }
+
     private struct CachedTextAreaEntry {
         var element: AXUIElement
         var role: String
@@ -560,7 +566,7 @@ actor BackgroundAXTextScanner {
         walkableFrame: CGRect,
         pupSize: CGFloat
     ) -> [PerchableTextLineSurface] {
-        guard AXIsProcessTrusted(), primaryScreenHeight > 0 else {
+        guard active, AXIsProcessTrusted(), primaryScreenHeight > 0 else {
             cachedAreas.removeAll()
             return []
         }
@@ -580,6 +586,7 @@ actor BackgroundAXTextScanner {
         var allSurfaces: [PerchableTextLineSurface] = []
 
         for win in windows.prefix(4) {
+            guard permitsProcess(win.pid, owner: win.ownerName) else { continue }
             let axApp = AXUIElementCreateApplication(win.pid)
             AXUIElementSetMessagingTimeout(axApp, 0.045)
 
@@ -590,6 +597,7 @@ actor BackgroundAXTextScanner {
             )
 
             for (areaIdx, found) in textElements.enumerated() {
+                guard permitsText(found.element) else { continue }
                 AXUIElementSetMessagingTimeout(found.element, 0.045)
                 let areaKey = "\(win.pid):\(win.windowID):\(areaIdx)"
                 freshAreas[areaKey] = CachedTextAreaEntry(
@@ -732,7 +740,7 @@ actor BackgroundAXTextScanner {
         walkableFrame: CGRect,
         pupSize: CGFloat
     ) -> [String: PerchableTextLineSurface] {
-        guard AXIsProcessTrusted(), !queries.isEmpty, primaryScreenHeight > 0 else {
+        guard active, AXIsProcessTrusted(), !queries.isEmpty, primaryScreenHeight > 0 else {
             return [:]
         }
 
@@ -747,7 +755,7 @@ actor BackgroundAXTextScanner {
 
         for q in queries {
             guard let area = cachedAreas[q.areaKey],
-                  let win = windowByID[q.windowID] else {
+                  let win = windowByID[q.windowID], win.pid == area.pid, permitsText(area.element) else {
                 continue
             }
 
@@ -873,7 +881,7 @@ actor BackgroundAXTextScanner {
                 let owner = entry[kCGWindowOwnerName as String] as? String ?? ""
                 // Skip if a single foreground window completely covers this window
                 let completelyCovered = occludersAbove.contains { $0.contains(appKitRect.insetBy(dx: 8, dy: 8)) }
-                if winID != 0 && !completelyCovered {
+                if winID != 0 && !completelyCovered && permitsProcess(pid, owner: owner) {
                     candidates.append(
                         CandidateWindowInfo(
                             windowID: winID,
@@ -893,6 +901,37 @@ actor BackgroundAXTextScanner {
         }
 
         return candidates
+    }
+
+    private func permitsProcess(_ pid: pid_t, owner: String?) -> Bool {
+        active && DesktopSurfacePolicy.permitsProcess(
+            bundle: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier, owner: owner
+        )
+    }
+
+    private func classifiedRole(_ element: AXUIElement) -> String? {
+        guard active else { return nil }
+        let role = copyStringAttribute(element, kAXRoleAttribute as CFString)
+        var ref: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &ref)
+        let subrole: String?
+        switch status {
+        case .success: subrole = ref as? String
+        case .attributeUnsupported, .noValue: subrole = ""
+        default: subrole = nil
+        }
+        return DesktopSurfacePolicy.permitsNode(role: role, subrole: subrole) ? role : nil
+    }
+
+    private func permitsText(_ element: AXUIElement) -> Bool {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success, permitsProcess(pid, owner: nil) else { return false }
+        return DesktopSurfacePolicy.permitsText(element, roleOf: classifiedRole) { child in
+            var ref: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(child, kAXParentAttribute as CFString, &ref) == .success,
+                  let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+            return (ref as! AXUIElement)
+        } && active
     }
 
     private func discoverTextElements(
@@ -976,7 +1015,7 @@ actor BackgroundAXTextScanner {
         primaryScreenHeight: CGFloat
     ) {
         guard depth <= 10, found.count < 3 else { return }
-        guard let role = copyStringAttribute(element, kAXRoleAttribute as CFString) else { return }
+        guard let role = classifiedRole(element) else { return }
         if role == "AXMenuBar" || role == "AXToolbar" || role == "AXOutline" || role == "AXTable" {
             return
         }
@@ -1014,10 +1053,9 @@ actor BackgroundAXTextScanner {
         var current: AXUIElement? = start
         for _ in 0..<5 {
             guard let el = current else { break }
-            if let role = copyStringAttribute(el, kAXRoleAttribute as CFString) {
-                if role == (kAXTextAreaRole as String) || role == (kAXTextFieldRole as String) {
-                    return (el, role)
-                }
+            guard let role = classifiedRole(el) else { return nil }
+            if role == (kAXTextAreaRole as String) || role == (kAXTextFieldRole as String) {
+                return (el, role)
             }
             var parentRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &parentRef) == .success,
@@ -1092,6 +1130,7 @@ actor BackgroundAXTextScanner {
     }
 
     private func queryVisibleCharacterRange(for element: AXUIElement, role: String) -> CFRange? {
+        guard permitsText(element) else { return nil }
         var ref: CFTypeRef?
         if AXUIElementCopyAttributeValue(element, kAXVisibleCharacterRangeAttribute as CFString, &ref) == .success,
            let ref,
@@ -1102,7 +1141,7 @@ actor BackgroundAXTextScanner {
             }
         }
         // Fallback strictly for compact `AXTextField` controls that only expose `AXNumberOfCharacters`
-        if role == (kAXTextFieldRole as String) {
+        if role == (kAXTextFieldRole as String), permitsText(element) {
             var countRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &countRef) == .success,
                let num = (countRef as? Int) ?? (countRef as? NSNumber)?.intValue,
@@ -1114,6 +1153,7 @@ actor BackgroundAXTextScanner {
     }
 
     private func querySelectedCaretLocation(for element: AXUIElement) -> Int? {
+        guard permitsText(element) else { return nil }
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &ref) == .success,
               let ref,
@@ -1128,6 +1168,7 @@ actor BackgroundAXTextScanner {
     }
 
     private func queryString(for element: AXUIElement, range: CFRange) -> String? {
+        guard permitsText(element) else { return nil }
         var mutableRange = range
         guard mutableRange.length > 0,
               let param = AXValueCreate(.cfRange, &mutableRange) else {
@@ -1184,6 +1225,7 @@ actor BackgroundAXTextScanner {
     }
 
     private func queryQuartzBounds(for element: AXUIElement, range: CFRange) -> CGRect? {
+        guard permitsText(element) else { return nil }
         var mutableRange = range
         guard mutableRange.length > 0,
               let param = AXValueCreate(.cfRange, &mutableRange) else {
@@ -1248,7 +1290,7 @@ actor BackgroundAXTextScanner {
         primaryScreenHeight: CGFloat,
         walkableFrame: CGRect
     ) -> PluckableTextToken? {
-        guard AXIsProcessTrusted(), !candidateLines.isEmpty, primaryScreenHeight > 0 else {
+        guard active, AXIsProcessTrusted(), !candidateLines.isEmpty, primaryScreenHeight > 0 else {
             return nil
         }
 
@@ -1274,7 +1316,7 @@ actor BackgroundAXTextScanner {
 
         for line in orderedLines {
             guard let area = cachedAreas[line.areaKey],
-                  let win = windowByID[line.windowID] else {
+                  let win = windowByID[line.windowID], win.pid == area.pid, permitsText(area.element) else {
                 continue
             }
 
@@ -1393,7 +1435,7 @@ actor BackgroundAXTextScanner {
         var explicitBg: RGBAColor?
 
         var mutableRange = lineRange
-        if mutableRange.length > 0,
+        if permitsText(element), mutableRange.length > 0,
            let param = AXValueCreate(.cfRange, &mutableRange) {
             var attrRef: CFTypeRef?
             if AXUIElementCopyParameterizedAttributeValue(
